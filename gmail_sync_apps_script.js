@@ -1,1129 +1,927 @@
 /**
  * ==============================================================================
- * FaWW Workspace - 지메일 출장/업무소통 자동 연동 시스템 (ChatGPT 연동 고도화 버전)
+ * FaWW Workspace - 지메일 출장/업무소통 자동 연동 시스템 (v2: 스레드 상태 조정 방식)
  * ==============================================================================
- * 
- * [동기화 문제 해결 체크리스트]
- * 1. OPENAI_API_KEY 에 실제 발급받은 OpenAI API 키를 입력하셔야 정상 작동합니다.
- * 2. 지메일에 "회사명/담당자명" 형태의 계층형 라벨(예: "1. 텔러스헬스/홍길동")이 적용되어 있어야 합니다.
- * 3. 메일은 "읽지 않음" 상태여야 하며, 별표(*)가 없어야 작동합니다.
+ *
+ * [v2에서 바뀐 것 — 중복 일정 문제의 근본 수정]
+ * 1. 답장이 올 때마다 스레드 전체를 "새 일정"으로 다시 뽑지 않습니다.
+ *    이미 등록된 이 스레드의 일정 목록(id 포함)을 ChatGPT에 함께 넘기고,
+ *    "새 메일 때문에 바뀌는 것만" id 기준으로 create / update / cancel 을 받습니다.
+ *    → 장소명 표기가 달라져도 같은 일정으로 인식합니다.
+ * 2. 답장 본문에서 인용문(> 로 시작하는 줄, "...님이 작성:" 이하)을 제거하고 분석합니다.
+ * 3. 구글 캘린더 일정은 만들 때 ID를 DB(businessTrips/{key}/calendarEventId)에 저장하고,
+ *    이후 수정·삭제는 항상 그 ID로만 합니다. 제목 유사도로 찾지 않습니다.
+ * 4. 조율중 → 확정으로 바뀌는 순간 캘린더 일정이 없으면 만듭니다. (예전엔 안 만들어졌음)
+ * 5. 캘린더 → 앱(external_events) 동기화 키를 웹앱과 같은 Google REST ID로 통일하고,
+ *    캘린더에서 지워진 일정은 앱에서도 지웁니다. (예전엔 영원히 남았음)
+ * 6. 처리한 메일은 별표 + DB(gmailSync/processed/{messageId}) 두 곳에 기록합니다.
+ *
+ * [설정] 스크립트 속성(Script Properties)에 아래 두 값을 등록해야 합니다.
+ *   FIREBASE_AUTH_TOKEN (또는 FIREBASE_DB_SECRET), OPENAI_API_KEY
+ *
+ * [실행 함수]
+ *   autoRegisterTripsWithChatGPT  — 메인 (시간 기반 트리거에 연결)
+ *   migrateLinkCalendarEventIds   — 1회: 기존 일정에 calendarEventId 채우기
+ *   cleanupDuplicatesDryRun       — 중복 정리 미리보기 (아무것도 지우지 않음)
+ *   cleanupDuplicatesApply        — 중복 정리 실행
+ *   previewLatestThreadParse      — 가장 최근 스레드의 ChatGPT 분석 결과만 로그 (DB 쓰기 없음)
+ *   resetThreadSyncStateBySubject — 특정 스레드를 다시 동기화하도록 표식 제거
  */
 
-// ⚠️ 보안을 위해 Firebase DB Auth Secret 및 OpenAI API Key를 구글 앱스 스크립트 속성(Script Properties)에서 읽어오도록 설정합니다.
-// 로컬 소스 코드나 Git 커밋에 API Key 및 Master DB Token이 노출되는 것을 완벽하게 방지합니다.
-const FIREBASE_DB_SECRET = PropertiesService.getScriptProperties().getProperty('FIREBASE_AUTH_TOKEN') || PropertiesService.getScriptProperties().getProperty('FIREBASE_DB_SECRET') || "YOUR_FIREBASE_DB_SECRET_HERE";
-const FIREBASE_DB_URL = `https://coworking-tool-default-rtdb.firebaseio.com/businessTrips.json?auth=${FIREBASE_DB_SECRET}`;
-const COMMUNICATIONS_DB_URL = `https://coworking-tool-default-rtdb.firebaseio.com/businessCommunications.json?auth=${FIREBASE_DB_SECRET}`;
-const EXTERNAL_EVENTS_DB_URL = `https://coworking-tool-default-rtdb.firebaseio.com/external_events.json?auth=${FIREBASE_DB_SECRET}`;
-const LEAVES_DB_URL = `https://coworking-tool-default-rtdb.firebaseio.com/leaves.json?auth=${FIREBASE_DB_SECRET}`;
+// ------------------------------------------------------------------------------
+// 설정
+// ------------------------------------------------------------------------------
+const CONFIG = {
+  FIREBASE_DB_ROOT: 'https://coworking-tool-default-rtdb.firebaseio.com',
+  CALENDAR_NAME: 'FAWW',
+  OPENAI_MODEL: 'gpt-4o-mini',
+  TIMEZONE: 'Asia/Seoul',
 
-const OPENAI_API_KEY = PropertiesService.getScriptProperties().getProperty('OPENAI_API_KEY') || "YOUR_OPENAI_API_KEY_HERE";
+  MAX_THREADS_PER_RUN: 50,          // 한 번 실행에 살펴볼 스레드 수 (최신순)
+  GMAIL_NEWER_THAN_DAYS: 0,         // 0이면 제한 없음. 예: 90 → 최근 90일 스레드만 검색
+  MAX_MESSAGES_PER_RUN: 40,         // 한 번 실행에 ChatGPT로 분석할 새 메일 수 상한 (6분 실행 제한 보호)
 
+  CREATE_CALENDAR_ONLY_WHEN_CONFIRMED: true,  // '확정'일 때만 캘린더 일정 생성
+  DELETE_CALENDAR_WHEN_UNCONFIRMED: false,    // 확정→조율중으로 되돌아가면 캘린더 일정 삭제(true) / 제목만 [조율중]으로(false)
+  AUTO_CANCEL_OTHER_CANDIDATES: true,         // 한 후보가 확정되면 같은 스레드·담당자의 다른 '조율중' 후보 자동 삭제
+  MARK_PROCESSED_WITH_STAR: true,             // 처리한 메일에 별표 (이전 버전과 호환)
 
+  SYNC_WINDOW_PAST_MONTHS: 3,       // 캘린더 조회 범위 (과거)
+  SYNC_WINDOW_FUTURE_MONTHS: 6,     // 캘린더 조회 범위 (미래)
+  EXTERNAL_EVENTS_PRESERVE_APP_FIELDS: true,  // 앱에서 바꾼 담당자/상태/우선순위 보존
+};
+
+const FIREBASE_DB_SECRET = PropertiesService.getScriptProperties().getProperty('FIREBASE_AUTH_TOKEN')
+  || PropertiesService.getScriptProperties().getProperty('FIREBASE_DB_SECRET') || '';
+const OPENAI_API_KEY = PropertiesService.getScriptProperties().getProperty('OPENAI_API_KEY') || '';
+
+const TRIP_ID_TAG = 'FaWW 출장연동 ID';
+const LEAVE_ID_TAG = 'FaWW 휴가연동 ID';
+const THREAD_ID_TAG = 'Gmail Thread ID';
+
+// ------------------------------------------------------------------------------
+// 메인
+// ------------------------------------------------------------------------------
 function autoRegisterTripsWithChatGPT() {
-  Logger.log("=== FaWW Gmail ChatGPT Sync Started ===");
+  log('=== FaWW Gmail Sync v2 시작 ===');
 
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(30000)) {
-    Logger.log("⚠️ 동기화 프로세스가 이미 실행 중입니다. 중복 방지를 위해 이번 실행은 안전하게 스킵합니다.");
+    log('⚠️ 이미 실행 중이라 이번 실행은 건너뜁니다.');
     return;
   }
+
+  const stats = { threads: 0, messages: 0, created: 0, updated: 0, cancelled: 0, communications: 0, errors: 0 };
 
   try {
-    if (!FIREBASE_DB_SECRET || FIREBASE_DB_SECRET === "YOUR_FIREBASE_DB_SECRET_HERE") {
-    Logger.log("❌ 오류: Firebase DB Secret(또는 Auth Token)이 설정되지 않았습니다. 앱스 스크립트 속성(Script Properties)에 'FIREBASE_AUTH_TOKEN' 또는 'FIREBASE_DB_SECRET'을 등록해 주세요.");
+    if (!FIREBASE_DB_SECRET) { log('❌ 스크립트 속성 FIREBASE_AUTH_TOKEN(또는 FIREBASE_DB_SECRET)이 없습니다.'); return; }
+    if (!OPENAI_API_KEY) { log('❌ 스크립트 속성 OPENAI_API_KEY가 없습니다.'); return; }
+
+    const threads = findTargetThreads_();
+    if (!threads) return;
+
+    const processedRaw = dbGet_('gmailSync/processed');
+    const allTripsRaw = dbGet_('businessTrips');
+    if (processedRaw === undefined || allTripsRaw === undefined) {
+      log('❌ DB를 읽지 못해 이번 실행을 중단합니다. (빈 목록으로 진행하면 모든 일정이 신규로 등록되어 중복이 생기므로)');
+      return;
+    }
+    const processed = processedRaw || {};
+    const allTrips = allTripsRaw || {};
+    let analyzed = 0;
+
+    for (let i = 0; i < threads.length; i++) {
+      if (analyzed >= CONFIG.MAX_MESSAGES_PER_RUN) { log(`⏸️ 실행당 분석 상한(${CONFIG.MAX_MESSAGES_PER_RUN})에 도달. 나머지는 다음 실행에서 처리합니다.`); break; }
+
+      const thread = threads[i];
+      const labelInfo = parseTripLabel_(thread);
+      if (!labelInfo) continue;
+
+      const messages = thread.getMessages();
+      const pending = messages.filter(m => !m.isStarred() && !processed[m.getId()]);
+      if (pending.length === 0) continue;
+
+      stats.threads++;
+      const threadId = thread.getId();
+
+      for (let p = 0; p < pending.length; p++) {
+        if (analyzed >= CONFIG.MAX_MESSAGES_PER_RUN) break;
+        const msg = pending[p];
+        const msgIndex = messages.indexOf(msg);
+        analyzed++;
+        stats.messages++;
+
+        try {
+          const threadTrips = tripsForThread_(allTrips, threadId);
+          const context = buildThreadContext_(messages, msgIndex, labelInfo, threadTrips);
+          log(`🚀 [${labelInfo.category}/${labelInfo.assignee}] 분석: "${msg.getSubject()}" (스레드 내 ${msgIndex + 1}/${messages.length}번째, 등록된 일정 ${Object.keys(threadTrips).length}건)`);
+
+          const result = parseWithChatGPT_(context);
+          if (!result) { stats.errors++; continue; }   // 분석 실패: 표식 남기지 않고 다음 실행에 재시도
+
+          applyParseResult_(result, { thread, threadId, msg, labelInfo, allTrips, threadTrips, stats });
+          markProcessed_(msg, processed);
+        } catch (e) {
+          stats.errors++;
+          log(`🔥 메일 처리 오류 (${msg.getSubject()}): ${e.message}`);
+        }
+      }
+    }
+
+    try {
+      syncGoogleCalendarDirectlyToFirebase();
+      syncLeavesToGoogleCalendar();
+    } catch (e) {
+      log('⚠️ 캘린더 동기화 오류: ' + e.message);
+    }
+  } catch (e) {
+    log('🔥 전역 오류: ' + e);
+  } finally {
+    lock.releaseLock();
+  }
+
+  log(`=== 완료: 스레드 ${stats.threads}, 메일 ${stats.messages}, 생성 ${stats.created}, 수정 ${stats.updated}, 취소 ${stats.cancelled}, 소통 ${stats.communications}, 오류 ${stats.errors} ===`);
+}
+
+// ------------------------------------------------------------------------------
+// Gmail 조회
+// ------------------------------------------------------------------------------
+function findTargetThreads_() {
+  const labels = GmailApp.getUserLabels().filter(l => l.getName().indexOf('/') !== -1);
+  if (labels.length === 0) { log('⚠️ "회사명/담당자명" 형태의 계층형 라벨이 없습니다.'); return null; }
+
+  let query = '(' + labels.map(l => `label:"${l.getName()}"`).join(' OR ') + ')';
+  if (CONFIG.GMAIL_NEWER_THAN_DAYS > 0) query += ` newer_than:${CONFIG.GMAIL_NEWER_THAN_DAYS}d`;
+
+  const threads = GmailApp.search(query, 0, CONFIG.MAX_THREADS_PER_RUN);
+  log(`대상 라벨 ${labels.length}개, 스레드 ${threads.length}개`);
+  return threads;
+}
+
+function parseTripLabel_(thread) {
+  const label = thread.getLabels().find(l => l.getName().indexOf('/') !== -1);
+  if (!label) return null;
+  const parts = label.getName().split('/');
+  return {
+    category: parts[0].replace(/^\d+[\.\s]*/, '').trim() || '일반출장',
+    assignee: parts.length > 1 ? parts[1].trim() : ''
+  };
+}
+
+/** 답장 본문에서 인용문·서명 블록을 제거 */
+function stripQuotedText_(body) {
+  const lines = (body || '').replace(/\r/g, '').split('\n');
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const t = line.trim();
+    // 인용 시작 패턴: 이 줄부터 끝까지 버림
+    if (/^(On .+ wrote:|.+님이 작성:|.+(이|가) 작성:|\d{4}[.년].{0,40}(작성|wrote):?|-{2,}\s*Original Message\s*-{2,}|-{2,}\s*원본 메.지\s*-{2,}|From:\s.+|보낸 사람:\s.+|발신:\s.+)$/i.test(t)) break;
+    if (t.startsWith('>')) continue;
+    out.push(line);
+  }
+  return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function buildThreadContext_(messages, newIndex, labelInfo, threadTrips) {
+  const thread = [];
+  for (let k = 0; k <= newIndex; k++) {
+    const m = messages[k];
+    let body = stripQuotedText_(m.getPlainBody());
+    if (k < newIndex && body.length > 1500) body = body.slice(0, 1500) + '\n…(이하 생략)';
+    thread.push({
+      index: k + 1,
+      from: m.getFrom(),
+      date: Utilities.formatDate(m.getDate(), CONFIG.TIMEZONE, 'yyyy-MM-dd HH:mm'),
+      is_new: k === newIndex,
+      subject: m.getSubject(),
+      body: body
+    });
+  }
+  const registered = Object.keys(threadTrips).map(key => {
+    const t = threadTrips[key];
+    return { id: key, name: t.name, startDate: t.startDate || t.date, endDate: t.endDate || t.startDate || t.date, assignee: t.assignee, address: t.address, status: t.status || '조율중' };
+  });
+  return {
+    today: todayString_(),
+    label: { category: labelInfo.category, assignee: labelInfo.assignee },
+    registered_trips: registered,
+    thread: thread
+  };
+}
+
+// ------------------------------------------------------------------------------
+// ChatGPT 분석
+// ------------------------------------------------------------------------------
+function systemPrompt_(today) {
+  const year = today.split('-')[0];
+  return `너는 회사(FaWW) 메일 스레드를 읽고, 출장 일정 등록 시스템의 "현재 상태"를 어떻게 바꿔야 하는지 JSON으로 답하는 담당자다.
+오늘은 ${today} 이고 기준 연도는 ${year}년이다.
+
+입력 JSON:
+- registered_trips: 이 스레드로 이미 등록된 출장 목록 (id, name, startDate, endDate, assignee, address, status)
+- thread: 스레드의 메일들. is_new: true 인 메일이 "이번에 새로 도착한 메일"이고, 나머지는 이미 처리된 과거 메일이다.
+- label: 메일 라벨에서 나온 회사명(category)과 기본 담당자(assignee)
+
+너의 일: **is_new 메일 때문에 바뀌어야 하는 것만** 출력한다. 과거 메일의 내용은 이미 registered_trips 에 반영되어 있다고 가정하라.
+
+출력 JSON 형식:
+{
+  "message_type": "trip" | "communication" | "ignore",
+  "communication": { "summary": "...", "category": "업무보고|공지사항|일정공유|일반문의", "sender": "..." },   // communication 일 때만
+  "trips": [
+    { "id": "<registered_trips의 id 또는 null>", "action": "create" | "update" | "cancel",
+      "name": "...", "startDate": "YYYY-MM-DD", "endDate": "YYYY-MM-DD", "assignee": "...", "contact": "...",
+      "address": "...", "requiredPersonnel": 1, "requiredGender": "any|male|female", "status": "조율중" | "확정" }
+  ]
+}
+
+규칙 (엄격히):
+1. message_type
+   - "trip": 새 메일이 현장 출장(강의·피지컬 상담·점검·현장 미팅 등 실제 방문) 일정을 새로 제안/변경/확정/취소하거나, 기존 일정에 대한 답변인 경우.
+   - "communication": 서류 송부, 사인/결재 요청, 출입신청서, 비용/계약 질의, 단순 공지 등 방문 일정이 없는 업무 소통.
+   - "ignore": 자동 응답, 광고, 빈 메일, 단순 인사("감사합니다")처럼 아무것도 바꾸지 않는 메일. (기존 일정이 있고 아무 변화가 없으면 "trip" 에 trips: [] 로 답해도 된다.)
+2. trips 는 새 메일이 바꾸는 일정만. **registered_trips 에 이미 있는 일정(같은 장소, 같은 날짜)은 절대 create 하지 말고, 그 id 로 update 하라.** 장소명 표기가 조금 달라도(예: "동대문구청 피지컬 상담실" vs "찾아가는 건강상담(동대문)") 같은 방문이면 같은 일정이다.
+3. 일정 조율 메일(후보 날짜 여러 개 제안)은 "각 장소 × 각 후보 날짜"마다 trip 1개, status "조율중".
+4. 새 메일이 후보 중 하나를 확정하면("좋습니다", "확인했습니다", "진행하겠습니다", "픽스" 등): 그 후보 id 를 update + status "확정" 으로, 같은 장소의 나머지 후보 id 들은 action "cancel" 로 출력하라.
+5. 날짜 변경("12/10 → 12/12")은 기존 id 를 update 하고 startDate/endDate 에 **새 날짜**를 넣는다. 새 일정을 만들지 않는다.
+6. 취소/철회/제외 메일은 해당 id 를 action "cancel".
+7. update 할 때 name/assignee/address/contact 는 새 메일에 없으면 registered_trips 의 기존 값을 그대로 넣어라. 비워 두지 마라.
+8. 날짜: 연도가 없으면 ${year}년. 단일일 출장은 endDate = startDate. 날짜를 알 수 없는 출장은 출력하지 마라.
+9. assignee: 메일에 담당자/강사명이 명시되면 그 이름, 없으면 label.assignee. address: 목적지 주소 (발신자 서명란의 주소는 무시). 주소가 없으면 기관명.
+10. status 는 "조율중" 또는 "확정" 만 사용. 날짜를 제안/문의/조정 중이면 "조율중", 확정·동의가 명확하면 "확정".
+11. summary(communication)는 경어체 한 문장. 예: "준공검사보고서 사인 요청 건입니다."
+
+예시 A — 과거에 후보 2개(id t1: 12-10, id t2: 12-11)가 조율중이고, 새 메일이 "12/11로 진행하겠습니다":
+{"message_type":"trip","trips":[
+ {"id":"t2","action":"update","name":"동대문구청 피지컬 상담실","startDate":"${year}-12-11","endDate":"${year}-12-11","assignee":"홍길동","contact":"","address":"동대문구청","requiredPersonnel":1,"requiredGender":"any","status":"확정"},
+ {"id":"t1","action":"cancel","name":"동대문구청 피지컬 상담실","startDate":"${year}-12-10","endDate":"${year}-12-10","assignee":"홍길동","status":"조율중"}]}
+
+예시 B — 등록된 일정 없음, 새 메일이 "12월 10일 서울시청 방문 가능할까요?":
+{"message_type":"trip","trips":[
+ {"id":null,"action":"create","name":"서울시청 찾아가는 피지컬 상담실","startDate":"${year}-12-10","endDate":"${year}-12-10","assignee":"홍길동","contact":"","address":"서울시청","requiredPersonnel":1,"requiredGender":"any","status":"조율중"}]}
+
+예시 C — 새 메일이 "네, 확인했습니다. 감사합니다." 이고 등록된 일정이 이미 확정 상태:
+{"message_type":"trip","trips":[]}
+
+예시 D — 서류 송부 메일:
+{"message_type":"communication","communication":{"summary":"준공검사보고서 사인 요청 건입니다.","category":"업무보고","sender":"박지영"},"trips":[]}`;
+}
+
+function parseWithChatGPT_(context) {
+  const payload = {
+    model: CONFIG.OPENAI_MODEL,
+    response_format: { type: 'json_object' },
+    temperature: 0.1,
+    messages: [
+      { role: 'system', content: systemPrompt_(context.today) },
+      { role: 'user', content: JSON.stringify(context) }
+    ]
+  };
+  try {
+    const res = UrlFetchApp.fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'post', contentType: 'application/json',
+      headers: { Authorization: 'Bearer ' + OPENAI_API_KEY },
+      payload: JSON.stringify(payload), muteHttpExceptions: true
+    });
+    const json = JSON.parse(res.getContentText());
+    if (json.error) { log('❌ OpenAI 오류: ' + json.error.message); return null; }
+    let raw = json.choices[0].message.content.trim().replace(/^```json/i, '').replace(/^```/, '').replace(/```$/, '').trim();
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (!Array.isArray(parsed.trips)) parsed.trips = [];
+    return parsed;
+  } catch (e) {
+    log('🔥 ChatGPT 분석 실패: ' + e);
+    return null;
+  }
+}
+
+// ------------------------------------------------------------------------------
+// 분석 결과 적용
+// ------------------------------------------------------------------------------
+function applyParseResult_(result, ctx) {
+  const { msg, threadId, labelInfo, allTrips, threadTrips, stats } = ctx;
+
+  if (result.message_type === 'ignore') { log('⏭️ 변화 없음(ignore)'); return; }
+
+  if (result.message_type === 'communication') {
+    const c = result.communication || {};
+    const data = {
+      title: msg.getSubject(),
+      summary: c.summary || '업무 소통 내용 요약이 없습니다.',
+      category: c.category || '일반문의',
+      sender: c.sender || labelInfo.assignee || '미상',
+      categoryLabel: labelInfo.category,
+      sourceThreadId: threadId,
+      sourceMessageId: msg.getId(),
+      emailDate: msg.getDate().getTime(),
+      timestamp: Date.now()
+    };
+    const key = dbPost_('businessCommunications', data);
+    if (key) { dbPatch_(`businessCommunications/${key}`, { id: key }); stats.communications++; log(`📧 소통 등록: ${data.summary}`); }
     return;
   }
 
-  if (OPENAI_API_KEY === "YOUR_OPENAI_API_KEY_HERE" || !OPENAI_API_KEY) {
-    Logger.log("❌ 오류: OpenAI API Key가 설정되지 않았습니다. 앱스 스크립트 속성에 'OPENAI_API_KEY'를 등록해 주세요.");
-    return;
-  }
+  // message_type === 'trip'
+  const touched = {};
+  let confirmedAny = false;
 
-  // 1. 모든 지메일 사용자 라벨 조회
-  const allLabels = GmailApp.getUserLabels();
-  Logger.log(`지메일에 등록된 총 라벨 수: ${allLabels.length}개`);
+  for (let i = 0; i < result.trips.length; i++) {
+    const a = normalizeAction_(result.trips[i], labelInfo);
+    if (!a) continue;
 
-  // 계층형 라벨만 필터링 (/ 가 포함된 라벨 - 기존 출장용 라벨)
-  const targetLabels = allLabels.filter(l => l.getName().indexOf('/') !== -1);
-  const targetLabelNames = targetLabels.map(l => `label:"${l.getName()}"`);
+    // 대상 레코드 결정 (id 검증 → 결정적 중복 방지 → 전역 중복 방지)
+    let key = (a.id && threadTrips[a.id]) ? a.id : null;
+    if (!key && a.action !== 'create') {
+      key = findInThreadByDate_(threadTrips, a) || findInThreadByName_(threadTrips, a);
+      if (!key) { log(`⚠️ ${a.action} 대상 id(${a.id})를 찾지 못해 건너뜀: ${a.name} ${a.startDate}`); continue; }
+    }
+    if (!key && a.action === 'create') {
+      key = findInThreadByDate_(threadTrips, a);
+      if (!key) {
+        const g = findGlobalDuplicate_(allTrips, a);
+        if (g) log(`⚠️ 다른 스레드에 같은 일정이 있어 신규 대신 보완합니다 (Key: ${g})`);
+        key = g;
+      }
+      if (key) { log(`🛡️ 이미 등록된 일정이라 create → update 로 전환 (Key: ${key})`); a.action = 'update'; }
+    }
 
-  if (targetLabelNames.length === 0) {
-    Logger.log("⚠️ 동기화 대상 출장용 계층형 라벨이 지메일에 존재하지 않습니다. 동기화를 건너뜁니다.");
-    return;
-  }
-
-  // 2. 검색 Query 구성 (별표 여부와 관계없이 대상 라벨이 붙은 스레드를 일단 수집)
-  const searchQuery = `(${targetLabelNames.join(" OR ")})`;
-  Logger.log(`생성된 지메일 검색 쿼리: ${searchQuery}`);
-
-  // 최근 스레드 최대 50개 검색
-  const threads = GmailApp.search(searchQuery, 0, 50);
-  Logger.log(`Found ${threads.length} potential threads to inspect.`);
-
-  for (let i = 0; i < threads.length; i++) {
-    const thread = threads[i];
-    let mailCategory = "일반출장";
-    let labelAssignee = "";
-
-    // 메일의 라벨을 파싱하여 출장 카테고리(회사명)와 담당 직원명 동적 추출
-    const labels = thread.getLabels();
-    const tripLabel = labels.find(l => l.getName().indexOf('/') !== -1);
-
-    if (tripLabel) {
-      const labelName = tripLabel.getName();
-      const parts = labelName.split('/');
-      // 상위 카테고리에서 숫자 및 불필요한 번호 접두사 제거 (예: "1. 텔러스헬스" -> "텔러스헬스", "3.한국중부발전" -> "한국중부발전")
-      mailCategory = parts[0].replace(/^\d+[\.\s]*/, "").trim();
-      if (parts.length > 1) labelAssignee = parts[1].trim();
-    } else {
-      // 출장용 계층형 라벨이 없는 경우 처리 대상이 아니므로 다음 스레드로 패스
+    if (a.action === 'cancel') {
+      cancelTrip_(key, allTrips);
+      delete threadTrips[key];
+      touched[key] = true;
+      stats.cancelled++;
       continue;
     }
 
-    const messages = thread.getMessages();
-
-    // 스레드 내의 개별 메일(메시지) 단위로 순회하며 동기화되지 않은 건만 처리
-    for (let m = 0; m < messages.length; m++) {
-      const msg = messages[m];
-
-      // 이미 이 개별 메일에 별표(*)가 붙어있다면 동기화 완료로 간주하고 패스
-      if (msg.isStarred()) {
-        continue;
-      }
-
-      const subject = msg.getSubject();
-      const threadId = thread.getId();
-      
-      let contextBody = "";
-      for (let k = 0; k <= m; k++) {
-        contextBody += `\n--- [메일 ${k + 1}] ---\n${messages[k].getPlainBody()}\n`;
-      }
-      
-      const fullText = `[제목]: ${subject}\n[스레드 누적 본문]: ${contextBody}`;
-
-      console.log(`🚀 [${mailCategory}/${labelAssignee}] 개별 메일 분석 중... [제목: ${subject}]`);
-
-      let parsedData = parseEmailWithChatGPT(fullText);
-
-      if (parsedData) {
-        // 1. 일반 업무 소통 메일인 경우 (출장이 아님)
-        if (parsedData.is_trip === false) {
-          console.log(`📧 일반 소통 메일 감지: ${subject}`);
-
-          let communicationData = {
-            title: subject,
-            summary: parsedData.summary || "업무 소통 내용 요약이 없습니다.",
-            category: parsedData.category || "일반문의",
-            sender: parsedData.assignee || labelAssignee || "미상",
-            timestamp: Date.now(),
-            emailDate: msg.getDate().getTime(),
-            categoryLabel: mailCategory
-          };
-
-          const response = UrlFetchApp.fetch(COMMUNICATIONS_DB_URL, {
-            method: 'post',
-            contentType: 'application/json',
-            payload: JSON.stringify(communicationData),
-            muteHttpExceptions: true
-          });
-
-          const responseCode = response.getResponseCode();
-          const responseText = response.getContentText();
-          console.log(`Communication Response Code: ${responseCode} | Content: ${responseText}`);
-
-          if (responseCode === 200) {
-            try {
-              // Firebase가 자동 생성한 Key를 id 필드로 역맵핑(PATCH)하여 데이터 무결성 보장
-              const resObj = JSON.parse(responseText);
-              if (resObj && resObj.name) {
-                const baseDbUrl = COMMUNICATIONS_DB_URL.split('.json')[0];
-                const authParam = COMMUNICATIONS_DB_URL.split('?')[1] || "";
-                const patchUrl = `${baseDbUrl}/${resObj.name}.json?${authParam}`;
-
-                UrlFetchApp.fetch(patchUrl, {
-                  method: 'patch',
-                  contentType: 'application/json',
-                  payload: JSON.stringify({ id: resObj.name }),
-                  muteHttpExceptions: true
-                });
-              }
-            } catch (err) {
-              console.log(`⚠️ ID 필드 맵핑 패치 에러: ${err}`);
-            }
-
-            console.log(`✅ 일반 메일 요약 등록 완료: ${communicationData.summary}`);
-            msg.star(); // 개별 메일에 별표(*)를 달아 중복 파싱 차단
-          } else {
-            console.log(`❌ Firebase 전송 실패 (일반 소통): ${responseText}`);
-          }
-          continue;
-        }
-
-        // 2. 출장 메일인 경우
-        let tripsToRegister = [];
-        if (Array.isArray(parsedData.trips)) {
-          tripsToRegister = parsedData.trips;
-        } else if (parsedData.name) {
-          tripsToRegister = [parsedData];
-        }
-
-        if (tripsToRegister.length === 0) {
-          console.log("⚠️ 추출된 출장 정보가 없습니다.");
-          continue;
-        }
-
-        // 실시간 중복 체크를 위해 기존 DB 출장 일정 가져오기
-        const existingTrips = fetchExistingTrips();
-        let successfullyRegistered = false;
-
-        for (let j = 0; j < tripsToRegister.length; j++) {
-          const trip = tripsToRegister[j];
-          if (!trip.name) continue;
-
-          const sDate = trip.startDate || null;
-          const eDate = trip.endDate || sDate;
-
-          // 시작일과 종료일이 다를 경우 "시작일 to 종료일" 포맷으로 자동 변환 (달력 렌더링 최적화)
-          let dateVal = sDate || "";
-          if (sDate && eDate && sDate !== eDate) {
-            dateVal = `${sDate} to ${eDate}`;
-          }
-
-          let tripData = {
-            name: trip.name,
-            startDate: sDate,
-            endDate: eDate,
-            date: dateVal,
-            assignee: trip.assignee || labelAssignee || "미정", // 실제 파싱된 개별 강사/담당자를 우선 적용
-            contact: trip.contact || "",
-            address: trip.address || "주소 미상",
-            roomType: "single",
-            bookedHotel: "",
-            requiredGender: trip.requiredGender || "any",
-            requiredPersonnel: parseInt(trip.requiredPersonnel) || 1,
-            author: "Gmail 자동 등록",
-            category: mailCategory,
-            sourceThreadId: threadId,
-            status: parsedData.status || "조율중",
-            timestamp: Date.now()
-          };
-
-          const baseDbUrl = FIREBASE_DB_URL.split('.json')[0];
-          const authParam = FIREBASE_DB_URL.split('?')[1] || "";
-
-          const matchKeysByThread = findAllDuplicateTripsByThreadId(tripData, threadId, existingTrips);
-          const matchKeyByThread = matchKeysByThread && matchKeysByThread.length > 0 ? matchKeysByThread[0] : null;
-
-          // [분기 1] 취소 메일인 경우
-          if (parsedData.is_cancel === true) {
-            console.log(`🚨 출장 취소 메일 감지. 삭제 시도: ${tripData.name} (${tripData.assignee})`);
-            const matchKey = matchKeyByThread || findDuplicateTripForCancelOrUpdate(tripData, parsedData.originalStartDate, existingTrips);
-            if (matchKey) {
-              const deleteUrl = `${baseDbUrl}/${matchKey}.json?${authParam}`;
-              const deleteResponse = UrlFetchApp.fetch(deleteUrl, {
-                method: 'delete',
-                muteHttpExceptions: true
-              });
-              if (deleteResponse.getResponseCode() === 200) {
-                console.log(`✅ 기존 출장 일정 삭제 성공 (Key: ${matchKey})`);
-                
-                // [신규] 백엔드 기반 구글 캘린더 직통 삭제 로직 추가 (Option 2 대응)
-                findAndModifyGoogleCalendarEvent(matchKey, 'delete', null);
-                
-                successfullyRegistered = true;
-              } else {
-                console.log(`❌ 기존 출장 일정 삭제 실패: ${deleteResponse.getContentText()}`);
-              }
-            } else {
-              console.log(`⚠️ 취소할 기존 출장 일정을 찾지 못했습니다.`);
-              successfullyRegistered = true; // 메일은 별표 처리하도록 넘김
-            }
-            continue;
-          }
-
-          // [분기 2] 수정/변경 메일이거나 동일 스레드 내의 답장인 경우
-          if (parsedData.is_update === true || matchKeyByThread) {
-            console.log(`🔄 출장 수정 메일 감지. 업데이트 시도: ${tripData.name} (${tripData.assignee})`);
-            const matchKey = matchKeyByThread || findDuplicateTripForCancelOrUpdate(tripData, parsedData.originalStartDate, existingTrips);
-            if (matchKey) {
-              const patchUrl = `${baseDbUrl}/${matchKey}.json?${authParam}`;
-              const updateData = {
-                name: tripData.name,
-                startDate: tripData.startDate,
-                endDate: tripData.endDate,
-                date: tripData.date,
-                assignee: tripData.assignee,
-                contact: tripData.contact || existingTrips[matchKey].contact || "",
-                address: tripData.address,
-                requiredPersonnel: tripData.requiredPersonnel,
-                requiredGender: tripData.requiredGender,
-                category: tripData.category,
-                status: tripData.status,
-                sourceThreadId: tripData.sourceThreadId || existingTrips[matchKey].sourceThreadId || ""
-              };
-              const patchResponse = UrlFetchApp.fetch(patchUrl, {
-                method: 'patch',
-                contentType: 'application/json',
-                payload: JSON.stringify(updateData),
-                muteHttpExceptions: true
-              });
-              if (patchResponse.getResponseCode() === 200) {
-              console.log(`✅ 기존 출장 일정 수정 성공 (Key: ${matchKey})`);
-              
-              // [신규] 백엔드 기반 구글 캘린더 직통 수정 로직 추가 (Option 2 대응)
-              findAndModifyGoogleCalendarEvent(matchKey, 'update', updateData);
-              
-              // [핵심] 조율이 확정된 경우 나머지 떨거지 일정 삭제
-              if (tripData.status === "확정" && matchKeysByThread && matchKeysByThread.length > 1) {
-                console.log(`🧹 확정된 일정 외의 잔여 후보 일정 ${matchKeysByThread.length - 1}개 자동 삭제를 시작합니다.`);
-                for (let i = 1; i < matchKeysByThread.length; i++) {
-                  const extraKey = matchKeysByThread[i];
-                  const delUrl = `${baseDbUrl}/${extraKey}.json?${authParam}`;
-                  UrlFetchApp.fetch(delUrl, { method: 'delete', muteHttpExceptions: true });
-                  findAndModifyGoogleCalendarEvent(extraKey, 'delete', null);
-                  console.log(`✅ 불필요한 후보 일정 삭제 완료 (Key: ${extraKey})`);
-                }
-              }
-              
-              successfullyRegistered = true;
-            } else {
-                console.log(`❌ 기존 출장 일정 수정 실패: ${patchResponse.getContentText()}`);
-              }
-              continue;
-            } else {
-              console.log(`⚠️ 수정할 기존 출장 일정을 찾지 못했습니다. 신규 등록으로 진행합니다.`);
-            }
-          }
-
-          // [분기 3] 일반 신규 등록 또는 수작업 중복 체크
-          const duplicateKey = findDuplicateTrip(tripData, existingTrips);
-          if (duplicateKey) {
-            console.log(`⚠️ 중복 일정 감지. 신규 등록을 스킵하고 기존 레코드를 보완합니다. (Key: ${duplicateKey})`);
-            const patchUrl = `${baseDbUrl}/${duplicateKey}.json?${authParam}`;
-            
-            const newStatus = tripData.status || existingTrips[duplicateKey].status;
-            
-            const patchResponse = UrlFetchApp.fetch(patchUrl, {
-              method: 'patch',
-              contentType: 'application/json',
-              payload: JSON.stringify({
-                contact: tripData.contact || existingTrips[duplicateKey].contact || "",
-                address: tripData.address || existingTrips[duplicateKey].address || "주소 미상",
-                status: newStatus
-              }),
-              muteHttpExceptions: true
-            });
-            if (patchResponse.getResponseCode() === 200) {
-              console.log(`✅ 중복 일정 보완 및 동기화 스킵 완료.`);
-              
-              if (newStatus) {
-                const updateData = {
-                  ...existingTrips[duplicateKey],
-                  ...tripData,
-                  status: newStatus
-                };
-                findAndModifyGoogleCalendarEvent(duplicateKey, 'update', updateData);
-              }
-              
-              successfullyRegistered = true;
-            }
-          } else {
-            // 완전 새 일정 등록
-            const response = UrlFetchApp.fetch(FIREBASE_DB_URL, {
-              method: 'post',
-              contentType: 'application/json',
-              payload: JSON.stringify(tripData),
-              muteHttpExceptions: true
-            });
-
-            const responseCode = response.getResponseCode();
-            const responseText = response.getContentText();
-            console.log(`Response Code: ${responseCode} | Content: ${responseText}`);
-
-            if (responseCode === 200) {
-              try {
-                const resObj = JSON.parse(responseText);
-                if (resObj && resObj.name) {
-                  const patchUrl = `${baseDbUrl}/${resObj.name}.json?${authParam}`;
-                  UrlFetchApp.fetch(patchUrl, {
-                    method: 'patch',
-                    contentType: 'application/json',
-                    payload: JSON.stringify({ id: resObj.name }),
-                    muteHttpExceptions: true
-                  });
-
-                  // [신규] 백엔드 기반 구글 캘린더 직통 생성 (프론트엔드 다중 접속 중복 생성 버그 완벽 차단)
-                  try {
-                    // 대표님 요청 반영: '확정' 상태가 아니면 구글 캘린더를 지저분하게 만들지 않고 생략!
-                    if (tripData.status === "확정") {
-                      let targetCal = null;
-                      const cals = CalendarApp.getCalendarsByName("FAWW");
-                      if (cals && cals.length > 0) targetCal = cals[0];
-                      else targetCal = CalendarApp.getDefaultCalendar();
-  
-                      if (targetCal) {
-                        let descStr = `카테고리: ${tripData.category || '외부 연동'}\n담당자: ${tripData.assignee || '미지정'}\n연락처: ${tripData.contact || '없음'}\n주소: ${tripData.address || '없음'}\n[FaWW 출장연동 ID: ${resObj.name}]`;
-                        if (tripData.sourceThreadId) {
-                          descStr += `\n[Gmail Thread ID: ${tripData.sourceThreadId}]`;
-                        }
-  
-                        const gStart = new Date(tripData.startDate || tripData.date.split(' to ')[0]);
-                        let gEnd = new Date(tripData.endDate || tripData.date.split(' to ')[1] || tripData.startDate || tripData.date.split(' to ')[0]);
-  
-                        // 구글 캘린더 API 특성상 종일일정의 종료일은 +1일(Exclusive)이어야 함
-                        gEnd.setDate(gEnd.getDate() + 1);
-  
-                        const statusPrefix = `[확정]`;
-                        
-                        // 🌟 중복 방지: 동일 날짜에 이미 유사한 이름의 일정이 캘린더에 있는지 직접 확인 (스마트 키워드 매칭)
-                        const existingEvents = targetCal.getEvents(gStart, gEnd);
-                        let duplicateEvent = null;
-                        
-                        const extractWords = (str) => (str || '').split(/\s+/).filter(w => w.length >= 2).map(w => w.toLowerCase());
-                        const newNameWords = extractWords(tripData.name);
-                        
-                        for (let k = 0; k < existingEvents.length; k++) {
-                          const evtTitle = existingEvents[k].getTitle();
-                          const evtTitleWords = extractWords(evtTitle);
-                          
-                          let commonWordsCount = 0;
-                          newNameWords.forEach(nw => {
-                            if (evtTitleWords.some(ew => ew.includes(nw) || nw.includes(ew))) {
-                              commonWordsCount++;
-                            }
-                          });
-                          
-                          // 핵심 단어가 1개 이상 겹치면 대표님이 수동으로 만든 일정으로 간주!
-                          if (commonWordsCount >= 1) {
-                            duplicateEvent = existingEvents[k];
-                            break;
-                          }
-                        }
-  
-                        if (duplicateEvent) {
-                          console.log(`⚠️ 구글 캘린더에 이미 유사한 일정이 존재하여 기존 일정을 업데이트합니다: ${duplicateEvent.getTitle()}`);
-                          
-                          // 기존 제목 보존하면서 상태만 업데이트 (이미 확정이 있으면 냅둠)
-                          let originalTitle = duplicateEvent.getTitle();
-                          originalTitle = originalTitle.replace(/^\[조율중\]\s*/i, '').replace(/^\[확정\]\s*/i, '').replace(/^\[출장\]\s*/i, '');
-                          duplicateEvent.setTitle(`${statusPrefix} ${originalTitle}`);
-                          
-                          duplicateEvent.setDescription(descStr);
-                          if (tripData.address) duplicateEvent.setLocation(tripData.address);
-                        } else {
-                          targetCal.createAllDayEvent(`${statusPrefix} ${tripData.name}`, gStart, gEnd, {
-                            description: descStr,
-                            location: tripData.address || ''
-                          });
-                          console.log(`✅ 구글 캘린더 백엔드 직통 생성 완료: ${statusPrefix} ${tripData.name}`);
-                        }
-                      }
-                    } else {
-                      console.log(`ℹ️ 상태가 '${tripData.status}'이므로 구글 캘린더 생성을 생략합니다. (대표님 수동 캘린더 관리 우선)`);
-                    }
-                  } catch (calErr) {
-                    console.log(`⚠️ 구글 캘린더 백엔드 직통 생성/업데이트 실패: ${calErr.message}`);
-                  }
-                }
-              } catch (err) {
-                console.log(`⚠️ ID 필드 맵핑 패치 에러: ${err}`);
-              }
-
-              console.log(`✅ 등록 완료: ${tripData.name} (담당자: ${tripData.assignee} | 주소: ${tripData.address} | 날짜: ${tripData.date})`);
-              successfullyRegistered = true;
-            } else {
-              console.log(`❌ Firebase 전송 실패 (출장): ${responseText}`);
-            }
-          }
-        }
-
-        if (successfullyRegistered) {
-          msg.star(); // 개별 메일에 별표(*)를 부여하여 다음 동기화 시 스킵
-        }
-      }
+    if (a.action === 'create') {
+      const created = createTrip_(a, threadId, labelInfo, msg);
+      if (!created) { stats.errors++; continue; }
+      const newKey = created.id;
+      allTrips[newKey] = created;
+      threadTrips[newKey] = created;
+      touched[newKey] = true;
+      stats.created++;
+      if (a.status === '확정') confirmedAny = true;
+      continue;
     }
+
+    // update
+    const prevStatus = allTrips[key].status;
+    updateTrip_(key, a, allTrips, msg);
+    threadTrips[key] = allTrips[key];
+    touched[key] = true;
+    stats.updated++;
+    if (a.status === '확정' && prevStatus !== '확정') confirmedAny = true;
   }
 
-  // 365일 무적 구글 캘린더 직통 동기화 자동 연결 호출
-  try {
-    syncGoogleCalendarDirectlyToFirebase();
-    syncLeavesToGoogleCalendar();
-  } catch (syncErr) {
-    Logger.log("⚠️ 캘린더 직통 동기화 연쇄 호출 에러: " + syncErr.message);
-  }
-
-  } catch (globalError) {
-    Logger.log("🔥 동기화 처리 중 전역 오류 발생: " + globalError);
-  } finally {
-    lock.releaseLock();
-    Logger.log("🔒 동기화 락 해제 완료");
-  }
-
-  Logger.log("=== FaWW Gmail ChatGPT Sync Finished ===");
-}
-
-
-function parseEmailWithChatGPT(emailContent) {
-  const url = "https://api.openai.com/v1/chat/completions";
-  const todayStr = getTodayString();
-  const currentYear = todayStr.split('-')[0];
-
-  const payload = {
-    "model": "gpt-4o-mini",
-    "response_format": { "type": "json_object" },
-    "messages": [
-      {
-        "role": "system",
-        "content": `너는 이메일 본문을 분석하여 실제 현장 출장(Business Trip) 건인지, 일반 업무 소통/보고/서류 전달(Business Communication) 건인지를 명확히 판별하고 JSON으로 반환하는 엄격한 AI 분류 전문가야.
-기준이 되는 오늘 날짜는 **${todayStr}** 이고, 현재 연도는 **${currentYear}년** 이다. 
-
-🔥 [출장 vs 일반 소통 판별 및 분류 규칙 (Strict Rules)] 🔥
-1. **'is_trip': true (실제 현장 출장 건)**
-   - 담당자/강사가 **실제 특정 외부 기관, 지자체, 사업장, 고객사에 직접 현장 방문**하여 강의, 피지컬 상담, 점검, 현장 미팅을 수행하는 **구체적인 출장 일정**일 때만 true로 설정하고 trips 배열을 구성하라.
-   - 반드시 "방문 목적지(장소명)"와 "구체적인 출장 수행 날짜"가 본문에 명시되어 있어야 한다.
-   - **기존 출장 일정의 변경/수정 메일이나 취소 메일도 'is_trip': true 로 판별하고 trips를 파싱하라.**
-   - [중요] 일정 조율을 위해 여러 가능한 날짜(후보)를 제안하는 "일정 조율 요청" 메일도 'is_trip': true 로 설정하되, 반드시 상태(status)를 "조율중"으로 분류하고 **제안된 모든 후보 날짜들을 각각 개별 trip 객체로 분리하여 파싱하라**. (예: 특정 본부에 후보 날짜가 3개 제안되었다면, 해당 본부의 trip 객체를 3개 만들어야 함)
-
-2. **'is_trip': false (일반 업무 소통/보고/요청 건)** - ⚠️ 아래 케이스는 목적지나 기관명이 언급되더라도 무조건 is_trip: false로 설정하라!
-   - 보고서/서류 첨부 송부, 결재/사인 요청 건 (예: 준공검사보고서 사인요청, 소개서 송부, 통장사본 첨부)
-   - 강사 출입 신청서 작성 요청, 서류 양식 제출 요청, 신원확인 건
-   - 단순히 운영 방식, 계약, 비용, 프로그램 확정/변경에 관한 질의응답 및 단순 공지/보고 건 (방문 일정이 수반되지 않는 건)
-   - 실제 현장 출장을 떠나는 주체가 아닌, 이메일을 통한 서류 전달 및 소통 건
-
-🔥 [1. 출장 메일인 경우 (is_trip: true) 최상위 필드 및 trips 추출 규칙] 🔥
-- **최상위 JSON 스키마 필드**:
-  * 'is_trip': true 로 설정.
-  * 'is_update' (boolean): 메일 제목이나 본문에서 기존 일정을 **변경, 수정, 연기, 날짜 조정**한다는 내용이 있을 때 true.
-  * 'is_cancel' (boolean): 메일 내용에서 기존 일정을 **취소, 철회, 제외, 회수**한다는 내용이 있을 때 true.
-  * 'originalStartDate' (string, YYYY-MM-DD 또는 null): 일정 변경('is_update: true') 또는 취소('is_cancel: true') 시, 변경/취소되기 전 **원래의 출장 시작 날짜**. 메일에 기존 날짜 정보가 없다면 정황으로 추정하거나 알 수 없으면 null 로 지정.
-  * 'status' (string): 현재 출장 일정의 확정 여부. 메일 맥락 상 날짜나 일정을 제안/조율/문의 중이거나 변경을 요청하는 단계면 "조율중"으로 설정하라. 반면 "좋습니다", "확인했습니다", "픽스하시죠", "진행하겠습니다" 등 확정 및 동의의 표현이 명확하면 "확정"으로 설정하라.
-
-- **trips 배열 내의 개별 출장 객체 추출 (⚠️ 절대 누락 금지)**:
-  * [중요] 메일 본문이나 표(Table)에 여러 개의 지사, 장소가 나열되어 있고 각 장소별로 후보 날짜가 여러 개 제안된 경우, **단 한 건도 누락하지 말고 반드시 "각 장소 x 각 후보 날짜" 조합마다 1개의 개별 trip 객체로 완벽히 분리하여 추출하라**. (예: 12개 장소에 각각 3개씩 후보 날짜가 적혀있다면 배열에 총 36개의 객체가 들어가야 함)
-  * name: 출장 목적지 이름 또는 기관명 (예: "부산 기장군청 피지컬상담실 방문"). 본문에서 파악된 정보가 없으면 제목을 참고하라.
-  * startDate: 출장 시작 날짜 (형식: YYYY-MM-DD). 이메일 본문에 연도 없이 월/일만 있는 경우(예: "6월 16일"), 기준 연도인 ${currentYear}년을 적용하여 "${currentYear}-06-16" 형식으로 채워라. 변경/수정 메일인 경우 **새로 변경된 날짜**를 여기에 채운다.
-  * endDate: 출장 종료 날짜 (형식: YYYY-MM-DD). 단일일 출장이거나 종료일이 없으면 startDate와 동일하게 지정하라.
-  * assignee: 출장 대상자 이름 (예: 강사명 또는 담당자명).
-  * contact: 출장자 연락처. 없으면 빈 문자열("")로 반환하라.
-  * address: 실제 출장 목적지 주소. 본문 하단 서명란에 있는 발신자 사무실 주소는 무시하라. 구체적인 주소가 없으면 제목의 지명(예: "부산 기장군청")을 주소로 반환하라.
-  * requiredPersonnel: 출장 총 인원수 (숫자 형식, 기본값 1).
-  * requiredGender: 필요한 성별 요구사항 ("any", "male", "female" 중 하나).
-
-🔥 [2. 일반 업무 소통 메일인 경우 (is_trip: false) 추출 규칙] 🔥
-- is_trip: false로 설정.
-- summary: [중요] 이메일 본문과 제목을 읽고 본질적인 소통 내용을 명확하고 직관적인 **단 1문장의 한글**로 요약하라. 경어체(~건입니다, ~바랍니다 등)로 단정하게 끝마치라. (예: "준공검사보고서 작성이 완료되어 사인 및 확인 요청 건입니다.")
-- category: 메일 성격에 맞춰 다음 4가지 대분류 중 하나를 정확히 매핑하라:
-  * '업무보고' (보고서/서류 전달, 사인/결재 요청, 피드백 건)
-  * '공지사항' (서비스 소개서, 전사 알림, 제도 개편, 공유 공지 건)
-  * '일정공유' (회의 개설, 일정 조율, 교육 예약 건)
-  * '일반문의' (단순 질문, 출입 서류 양식 요청 등 기타 건)
-- assignee: 메일 본문이나 발신자명에서 추정된 담당 직원/발신자 이름 (예: "박지영").
-
-[응답 형식 예시 1 - 신규 출장 메일인 경우]
-{
-  "is_trip": true,
-  "is_update": false,
-  "is_cancel": false,
-  "originalStartDate": null,
-  "status": "조율중",
-  "trips": [
-    {
-      "name": "동대문구청 찾아가는 피지컬 상담실",
-      "startDate": "${currentYear}-07-24",
-      "endDate": "${currentYear}-07-24",
-      "assignee": "김하람",
-      "contact": "",
-      "address": "동대문구청",
-      "requiredPersonnel": 1,
-      "requiredGender": "any"
-    }
-  ]
-}
-
-[응답 형식 예시 2 - 수정/변경 출장 메일인 경우]
-{
-  "is_trip": true,
-  "is_update": true,
-  "is_cancel": false,
-  "originalStartDate": "${currentYear}-07-25",
-  "status": "확정",
-  "trips": [
-    {
-      "name": "동대문구청 찾아가는 피지컬 상담실",
-      "startDate": "${currentYear}-07-28",
-      "endDate": "${currentYear}-07-28",
-      "assignee": "김하람",
-      "contact": "",
-      "address": "동대문구청",
-      "requiredPersonnel": 1,
-      "requiredGender": "any"
-    }
-  ]
-}
-
-[응답 형식 예시 3 - 일반 소통 메일인 경우]
-{
-  "is_trip": false,
-  "summary": "준공검사보고서 작성이 완료되어 사인 및 확인 요청 건입니다.",
-  "category": "업무보고",
-  "assignee": "박지영"
-}`
-      },
-      {
-        "role": "user",
-        "content": emailContent
+  // 확정이 생기면 같은 스레드·담당자의 남은 '조율중' 후보 정리
+  if (confirmedAny && CONFIG.AUTO_CANCEL_OTHER_CANDIDATES) {
+    const confirmed = Object.keys(threadTrips).filter(k => touched[k] && threadTrips[k].status === '확정').map(k => threadTrips[k]);
+    Object.keys(threadTrips).forEach(k => {
+      if (touched[k]) return;
+      const t = threadTrips[k];
+      if ((t.status || '조율중') !== '조율중') return;
+      const sameCase = confirmed.some(c => sameAssignee_(c.assignee, t.assignee) && (similarName_(c.name, t.name) || sameAddress_(c.address, t.address)));
+      if (sameCase) {
+        log(`🧹 확정에 따라 잔여 후보 삭제: ${t.name} ${t.startDate} (Key: ${k})`);
+        cancelTrip_(k, allTrips);
+        delete threadTrips[k];
+        stats.cancelled++;
       }
-    ],
-    "temperature": 0.2
-  };
-
-  const options = {
-    "method": "post",
-    "contentType": "application/json",
-    "headers": { "Authorization": "Bearer " + OPENAI_API_KEY },
-    "payload": JSON.stringify(payload),
-    "muteHttpExceptions": true
-  };
-
-  try {
-    const response = UrlFetchApp.fetch(url, options);
-    const json = JSON.parse(response.getContentText());
-    if (json.error) {
-      Logger.log("❌ OpenAI API 에러 발생: " + json.error.message);
-      return null;
-    }
-    if (json.choices && json.choices.length > 0) {
-      let rawContent = json.choices[0].message.content.trim();
-      // 마크다운 ```json 래퍼 정제
-      rawContent = rawContent.replace(/^```json/gi, '').replace(/^```/g, '').replace(/```$/g, '').trim();
-      return JSON.parse(rawContent);
-    }
-  } catch (e) {
-    Logger.log("🔥 에러 발생: " + e);
-  }
-  return null;
-}
-
-function getTodayString() {
-  return Utilities.formatDate(new Date(), "Asia/Seoul", "yyyy-MM-dd");
-}
-
-/**
- * Firebase Realtime Database에서 전체 출장 목록을 로드하는 헬퍼 함수
- */
-function fetchExistingTrips() {
-  try {
-    const response = UrlFetchApp.fetch(FIREBASE_DB_URL, {
-      method: "get",
-      muteHttpExceptions: true
     });
-    if (response.getResponseCode() === 200) {
-      return JSON.parse(response.getContentText()) || {};
-    }
-  } catch (e) {
-    console.log("⚠️ 기존 출장 목록 로드 에러: " + e);
   }
-  return {};
 }
 
-/**
- * 신규 등록 시 중복 여부를 감지하는 헬퍼 함수 (개선된 스마트 감지)
- */
-function findDuplicateTrip(newTrip, existingTrips) {
-  if (!existingTrips) return null;
-  const keys = Object.keys(existingTrips);
-  const cleanStr = (str) => (str || '').replace(/\s+/g, '').toLowerCase();
+function normalizeAction_(raw, labelInfo) {
+  if (!raw || typeof raw !== 'object') return null;
+  const action = String(raw.action || '').toLowerCase();
+  if (['create', 'update', 'cancel'].indexOf(action) === -1) return null;
+  const s = normalizeDate_(raw.startDate);
+  const e = normalizeDate_(raw.endDate) || s;
+  if (action !== 'cancel' && !s) { log(`⚠️ 날짜가 없는 일정은 건너뜀: ${raw.name}`); return null; }
+  return {
+    id: raw.id ? String(raw.id) : null,
+    action,
+    name: String(raw.name || '').trim(),
+    startDate: s, endDate: (e && e < s) ? s : e,
+    assignee: String(raw.assignee || labelInfo.assignee || '미정').trim(),
+    contact: String(raw.contact || '').trim(),
+    address: String(raw.address || '').trim() || '주소 미상',
+    requiredPersonnel: parseInt(raw.requiredPersonnel, 10) || 1,
+    requiredGender: ['any', 'male', 'female'].indexOf(raw.requiredGender) !== -1 ? raw.requiredGender : 'any',
+    status: raw.status === '확정' ? '확정' : '조율중'
+  };
+}
 
-  const newName = cleanStr(newTrip.name);
-  const newAssignee = cleanStr(newTrip.assignee);
-  const newDate = newTrip.startDate || newTrip.date || '';
-  const newAddr = cleanStr(newTrip.address);
+function normalizeDate_(v) {
+  if (!v) return null;
+  const m = String(v).match(/(\d{4})[-./](\d{1,2})[-./](\d{1,2})/);
+  if (!m) return null;
+  return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+}
 
-  // 단어 단위 비교를 위한 배열 (2글자 이상 단어만 추출)
-  const extractWords = (str) => (str || '').split(/\s+/).filter(w => w.length >= 2).map(w => w.toLowerCase());
-  const newNameWords = extractWords(newTrip.name);
+// ------------------------------------------------------------------------------
+// 일정 레코드 쓰기 (DB + 캘린더)
+// ------------------------------------------------------------------------------
+function tripRecordFromAction_(a, threadId, labelInfo, msg) {
+  return {
+    name: a.name,
+    startDate: a.startDate,
+    endDate: a.endDate,
+    date: a.startDate === a.endDate ? a.startDate : `${a.startDate} to ${a.endDate}`,
+    assignee: a.assignee,
+    contact: a.contact,
+    address: a.address,
+    requiredPersonnel: a.requiredPersonnel,
+    requiredGender: a.requiredGender,
+    category: labelInfo.category,
+    status: a.status,
+    sourceThreadId: threadId,
+    sourceMessageId: msg.getId(),
+    lastSyncedAt: Date.now()
+  };
+}
 
-  for (let i = 0; i < keys.length; i++) {
-    const key = keys[i];
-    const ext = existingTrips[key];
-    if (!ext) continue;
+function createTrip_(a, threadId, labelInfo, msg) {
+  const rec = Object.assign(tripRecordFromAction_(a, threadId, labelInfo, msg), {
+    roomType: 'single', bookedHotel: '', author: 'Gmail 자동 등록', timestamp: Date.now()
+  });
+  const key = dbPost_('businessTrips', rec);
+  if (!key) { log(`❌ DB 등록 실패: ${rec.name}`); return null; }
+  rec.id = key;
+  const patch = { id: key };
+  const eventId = syncCalendarForTrip_(key, rec);
+  if (eventId) { patch.calendarEventId = eventId; rec.calendarEventId = eventId; }
+  dbPatch_(`businessTrips/${key}`, patch);
+  log(`✅ 신규 등록: ${rec.name} | ${rec.date} | ${rec.assignee} | ${rec.status} (Key: ${key})`);
+  return rec;
+}
 
-    const extName = cleanStr(ext.name);
-    const extAssignee = cleanStr(ext.assignee);
-    const extDate = ext.startDate || ext.date || '';
-    const extAddr = cleanStr(ext.address);
+function updateTrip_(key, a, allTrips, msg) {
+  const prev = allTrips[key] || {};
+  const patch = tripRecordFromAction_(a, prev.sourceThreadId || '', { category: prev.category || '' }, msg);
+  if (!patch.name) patch.name = prev.name;
+  if (patch.address === '주소 미상' && prev.address) patch.address = prev.address;
+  if (!patch.contact && prev.contact) patch.contact = prev.contact;
+  if (prev.category) patch.category = prev.category; else delete patch.category;
+  delete patch.sourceThreadId;  // 원래 스레드 유지
 
-    // 1. 날짜가 동일한가?
-    const dateMatch = (extDate === newDate) || (ext.startDate && newTrip.startDate && ext.startDate === newTrip.startDate);
-    if (!dateMatch) continue;
+  const merged = Object.assign({}, prev, patch);
+  const eventId = syncCalendarForTrip_(key, merged);
+  if (eventId && eventId !== prev.calendarEventId) patch.calendarEventId = eventId;
+  if (eventId === null && prev.calendarEventId && CONFIG.DELETE_CALENDAR_WHEN_UNCONFIRMED) patch.calendarEventId = null;
 
-    // 2. 담당자가 동일한가? (또는 둘 다 동일 소속)
-    const assigneeMatch = (extAssignee === newAssignee) || (extAssignee.includes(newAssignee) || newAssignee.includes(extAssignee));
-    if (!assigneeMatch) continue;
+  dbPatch_(`businessTrips/${key}`, patch);
+  allTrips[key] = Object.assign(merged, { calendarEventId: patch.calendarEventId !== undefined ? patch.calendarEventId : prev.calendarEventId });
+  log(`🔄 수정: ${merged.name} | ${merged.date} | ${merged.assignee} | ${prev.status || '-'} → ${merged.status} (Key: ${key})`);
+}
 
-    // 3. 목적지 행사명이나 주소가 동일/유사한가?
-    let nameMatch = (extName === newName) || (extName.indexOf(newName) !== -1 || newName.indexOf(extName) !== -1);
-    
-    // 3-1. 스마트 단어 포함 감지 (예: "대법원 피지컬 케어" vs "대법원 형사재판부 피지컬 케어")
-    if (!nameMatch) {
-      const extNameWords = extractWords(ext.name);
-      let commonWordsCount = 0;
-      newNameWords.forEach(nw => {
-        if (extNameWords.some(ew => ew.includes(nw) || nw.includes(ew))) {
-          commonWordsCount++;
-        }
-      });
-      // 핵심 단어가 2개 이상 겹치거나, 이름이 짧아 1개만 추출되었는데 완벽히 겹치면 동일 일정으로 간주
-      if (commonWordsCount >= 2 || (newNameWords.length === 1 && commonWordsCount === 1)) {
-        nameMatch = true;
-      }
-    }
+function cancelTrip_(key, allTrips) {
+  const t = allTrips[key] || {};
+  deleteCalendarEventForTrip_(key, t);
+  dbDelete_(`businessTrips/${key}`);
+  delete allTrips[key];
+  log(`🗑️ 삭제: ${t.name} | ${t.startDate} | ${t.assignee} (Key: ${key})`);
+}
 
-    // 3-2. 주소 매칭 로직 ("주소미상" 끼리 묶이는 버그 방지)
-    const isValidAddr = (addr) => addr && addr !== "주소미상";
-    const addrMatch = isValidAddr(newAddr) && isValidAddr(extAddr) && 
-                      (extAddr.indexOf(newAddr) !== -1 || newAddr.indexOf(extAddr) !== -1);
+// ------------------------------------------------------------------------------
+// 중복 방지 헬퍼 (결정적 규칙)
+// ------------------------------------------------------------------------------
+const norm_ = s => String(s || '').replace(/\s+/g, '').toLowerCase();
+function sameAssignee_(a, b) { a = norm_(a); b = norm_(b); return !!a && !!b && (a === b || a.includes(b) || b.includes(a)); }
+function sameAddress_(a, b) {
+  a = norm_(a); b = norm_(b);
+  if (!a || !b || a === '주소미상' || b === '주소미상') return false;
+  return a === b || a.includes(b) || b.includes(a);
+}
+function similarName_(a, b) {
+  const na = norm_(a), nb = norm_(b);
+  if (!na || !nb) return false;
+  if (na === nb || na.includes(nb) || nb.includes(na)) return true;
+  const words = s => String(s || '').split(/[\s()\[\],/·]+/).filter(w => w.length >= 2).map(w => w.toLowerCase());
+  const wa = words(a), wb = words(b);
+  const common = wa.filter(w => wb.some(x => x.includes(w) || w.includes(x))).length;
+  return common >= 2 || (wa.length === 1 && common === 1);
+}
+/** 정리 도구 전용 느슨한 비교: 3글자 이상 핵심 단어가 하나라도 겹치면 같은 건으로 '의심' */
+const GENERIC_WORDS_ = ['피지컬', '상담실', '상담', '출장', '프로그램', '케어', '찾아가는', '건강', '방문', '교육', '강의', '본부', '지사', '센터', '사업소'];
+function looselySimilarName_(a, b) {
+  const words = s => String(s || '').split(/[\s()\[\],/·]+/).map(w => w.toLowerCase()).filter(w => w.length >= 3 && !GENERIC_WORDS_.some(g => w === g));
+  const wa = words(a), wb = words(b);
+  return wa.some(w => wb.some(x => x.includes(w) || w.includes(x)));
+}
+function tripsForThread_(allTrips, threadId) {
+  const out = {};
+  Object.keys(allTrips).forEach(k => { if (allTrips[k] && allTrips[k].sourceThreadId === threadId) out[k] = allTrips[k]; });
+  return out;
+}
+/** 같은 스레드에서 날짜+담당자가 같은 일정 (장소명이 달라도 같은 건) */
+function findInThreadByDate_(threadTrips, a) {
+  const keys = Object.keys(threadTrips).filter(k => {
+    const t = threadTrips[k];
+    return (t.startDate || t.date) === a.startDate && sameAssignee_(t.assignee, a.assignee);
+  });
+  if (keys.length === 0) return null;
+  // 이름 표기가 달라도 핵심 단어·주소가 하나라도 통하면 같은 건. 장소가 분명히 다르면(같은 날 두 곳 방문) 별개.
+  const related = k => similarName_(threadTrips[k].name, a.name) || looselySimilarName_(threadTrips[k].name, a.name) || sameAddress_(threadTrips[k].address, a.address);
+  const strong = keys.find(k => similarName_(threadTrips[k].name, a.name) || sameAddress_(threadTrips[k].address, a.address));
+  if (strong) return strong;
+  const loose = keys.filter(related);
+  return loose.length === 1 ? loose[0] : null;
+}
+function findInThreadByName_(threadTrips, a) {
+  const keys = Object.keys(threadTrips).filter(k => sameAssignee_(threadTrips[k].assignee, a.assignee) && (similarName_(threadTrips[k].name, a.name) || sameAddress_(threadTrips[k].address, a.address)));
+  return keys.length === 1 ? keys[0] : null;
+}
+/** 다른 스레드(전달 메일 등)에 같은 날짜·담당자·장소의 일정이 있으면 그 키 */
+function findGlobalDuplicate_(allTrips, a) {
+  const keys = Object.keys(allTrips).filter(k => {
+    const t = allTrips[k];
+    if (!t || (t.startDate || t.date) !== a.startDate) return false;
+    if (!sameAssignee_(t.assignee, a.assignee)) return false;
+    return norm_(t.name) === norm_(a.name) || sameAddress_(t.address, a.address);
+  });
+  return keys.length === 1 ? keys[0] : null;
+}
 
-    if (nameMatch || addrMatch) {
-      return key; // 중복 레코드 Key 반환!
-    }
+// ------------------------------------------------------------------------------
+// 구글 캘린더
+// ------------------------------------------------------------------------------
+function getTargetCalendar_() {
+  const cals = CalendarApp.getCalendarsByName(CONFIG.CALENDAR_NAME);
+  return (cals && cals.length > 0) ? cals[0] : CalendarApp.getDefaultCalendar();
+}
+function parseYmdLocal_(ymd) { const p = ymd.split('-').map(Number); return new Date(p[0], p[1] - 1, p[2]); }
+function syncWindow_() {
+  const now = new Date();
+  return { start: new Date(now.getFullYear(), now.getMonth() - CONFIG.SYNC_WINDOW_PAST_MONTHS, 1), end: new Date(now.getFullYear(), now.getMonth() + CONFIG.SYNC_WINDOW_FUTURE_MONTHS + 1, 0) };
+}
+function eventTitle_(trip) { return `[${trip.status || '조율중'}] ${trip.name}`; }
+function eventDescription_(key, trip) {
+  let d = `카테고리: ${trip.category || '외부 연동'}\n담당자: ${trip.assignee || '미지정'}\n연락처: ${trip.contact || '없음'}\n주소: ${trip.address || '없음'}\n[${TRIP_ID_TAG}: ${key}]`;
+  if (trip.sourceThreadId) d += `\n[${THREAD_ID_TAG}: ${trip.sourceThreadId}]`;
+  return d;
+}
+
+/** 저장된 calendarEventId → 없으면 설명란 태그로 검색 */
+function findCalendarEventForTrip_(cal, key, trip) {
+  if (trip && trip.calendarEventId) {
+    try { const ev = cal.getEventById(trip.calendarEventId); if (ev) return ev; } catch (e) { /* 삭제된 일정 */ }
+  }
+  const w = syncWindow_();
+  const events = cal.getEvents(w.start, w.end);
+  const tag = `[${TRIP_ID_TAG}: ${key}]`;
+  for (let i = 0; i < events.length; i++) {
+    if ((events[i].getDescription() || '').indexOf(tag) !== -1) return events[i];
   }
   return null;
 }
 
 /**
- * [신규] 스레드 ID 기반으로 매칭되는 모든 일정(다중 후보 날짜 포함)을 찾는 헬퍼 함수
+ * 일정 상태에 맞게 캘린더 일정을 생성/수정/삭제. 반환: 캘린더 일정 ID (없으면 null)
  */
-function findAllDuplicateTripsByThreadId(tripData, threadId, existingTrips) {
-  if (!existingTrips || !threadId) return [];
-  const keys = Object.keys(existingTrips);
-  const cleanStr = (str) => (str || '').replace(/\s+/g, '').toLowerCase();
-  
-  const matchedKeys = [];
-
-  for (let i = 0; i < keys.length; i++) {
-    const ext = existingTrips[keys[i]];
-    if (ext.sourceThreadId === threadId) {
-      // 스레드 아이디가 같더라도 장소/이름이 어느정도 일치해야 같은 건으로 취급 (한 스레드에 여러 출장지가 있을 수 있으므로)
-      const nameMatch = ext.name && tripData.name && (cleanStr(ext.name).includes(cleanStr(tripData.name)) || cleanStr(tripData.name).includes(cleanStr(ext.name)));
-      const addrMatch = ext.address && tripData.address && ext.address !== "주소 미상" && (ext.address.includes(tripData.address) || tripData.address.includes(ext.address));
-      
-      if (nameMatch || addrMatch) {
-        matchedKeys.push(keys[i]);
-      }
-    }
-  }
-  return matchedKeys;
-}
-
-/**
- * 수정/취소 건 처리를 위해 기존 등록된 일정 목록 중에서 매칭 대상을 탐색하는 헬퍼 함수
- */
-function findDuplicateTripForCancelOrUpdate(newTrip, originalStartDate, existingTrips) {
-  const keys = Object.keys(existingTrips);
-  const cleanStr = (str) => (str || '').replace(/\s+/g, '').toLowerCase();
-
-  const targetDate = originalStartDate || newTrip.startDate;
-
-  for (let i = 0; i < keys.length; i++) {
-    const key = keys[i];
-    const ext = existingTrips[key];
-
-    // 담당자가 같은지 확인
-    const assigneeMatch = ext.assignee && newTrip.assignee &&
-      (cleanStr(ext.assignee) === cleanStr(newTrip.assignee));
-
-    if (!assigneeMatch) continue;
-
-    // 날짜 조건이 맞는지 확인
-    const dateMatch = (ext.startDate === targetDate) || (ext.date === targetDate);
-    if (!dateMatch) continue;
-
-    // 목적지 이름이 매치되는지 확인
-    const extName = cleanStr(ext.name);
-    const newName = cleanStr(newTrip.name);
-    const nameMatch = extName.indexOf(newName) !== -1 || newName.indexOf(extName) !== -1;
-
-    if (nameMatch) {
-      return key;
-    }
-  }
-
-  // 날짜가 정확히 떨어지지 않는 경우에 대비해 날짜 조건 없이 담당자와 목적지만 일치하는 최근 항목을 한 번 더 탐색
-  for (let i = 0; i < keys.length; i++) {
-    const key = keys[i];
-    const ext = existingTrips[key];
-
-    const assigneeMatch = ext.assignee && newTrip.assignee &&
-      (cleanStr(ext.assignee) === cleanStr(newTrip.assignee));
-
-    if (!assigneeMatch) continue;
-
-    const extName = cleanStr(ext.name);
-    const newName = cleanStr(newTrip.name);
-    if (extName === newName || extName.indexOf(newName) !== -1 || newName.indexOf(extName) !== -1) {
-      return key;
-    }
-  }
-
-  return null;
-}
-
-/**
- * [신규] 구글 캘린더 일정을 검색하여 취소(삭제) 또는 수정(업데이트)하는 헬퍼 함수
- * Firebase DB(businessTrips)가 아닌, 실제 구글 캘린더 연동(Option 2)의 삭제/수정을 담당합니다.
- */
-function findAndModifyGoogleCalendarEvent(matchKey, action, updateData) {
+function syncCalendarForTrip_(key, trip) {
   try {
-    let targetCal = null;
-    const cals = CalendarApp.getCalendarsByName("FAWW");
-    if (cals && cals.length > 0) targetCal = cals[0];
-    else targetCal = CalendarApp.getDefaultCalendar();
+    const cal = getTargetCalendar_();
+    if (!cal) return null;
+    const existing = findCalendarEventForTrip_(cal, key, trip);
+    const confirmed = trip.status === '확정';
 
-    if (!targetCal) return false;
-
-    // 검색 기간 설정 (과거 3개월 ~ 미래 6개월)
-    const now = new Date();
-    const startDate = new Date(now.getFullYear(), now.getMonth() - 3, 1);
-    const endDate = new Date(now.getFullYear(), now.getMonth() + 7, 0);
-
-    const events = targetCal.getEvents(startDate, endDate);
-    let targetEvent = null;
-
-    // 1순위: Description에 저장해둔 "[FaWW 출장연동 ID: matchKey]" 고유 아이디로 정확히 찾기
-    for (let i = 0; i < events.length; i++) {
-      const desc = events[i].getDescription();
-      if (desc && desc.includes(`[FaWW 출장연동 ID: ${matchKey}]`)) {
-        targetEvent = events[i];
-        break;
-      }
+    if (!confirmed && CONFIG.CREATE_CALENDAR_ONLY_WHEN_CONFIRMED) {
+      if (!existing) return null;
+      if (CONFIG.DELETE_CALENDAR_WHEN_UNCONFIRMED) { existing.deleteEvent(); log(`📅 확정 해제로 캘린더 일정 삭제 (Key: ${key})`); return null; }
+      // 제목만 상태 반영
     }
 
-    // 2순위: 혹시 고유 아이디가 누락되었다면 제목과 담당자로 교차 검증 (백업 탐색)
-    if (!targetEvent && updateData && updateData.name) {
-      for (let i = 0; i < events.length; i++) {
-        const title = events[i].getTitle();
-        const desc = events[i].getDescription() || '';
-        const assignee = updateData.assignee || '';
-        if (title.includes(updateData.name) && (assignee === '' || desc.includes(assignee))) {
-          targetEvent = events[i];
-          break;
-        }
-      }
+    const start = parseYmdLocal_(trip.startDate || trip.date.split(' to ')[0]);
+    const end = parseYmdLocal_(trip.endDate || trip.date.split(' to ')[1] || trip.startDate);
+    end.setDate(end.getDate() + 1); // 종일 일정 종료일은 exclusive
+
+    if (existing) {
+      existing.setTitle(eventTitle_(trip));
+      existing.setDescription(eventDescription_(key, trip));
+      existing.setLocation(trip.address && trip.address !== '주소 미상' ? trip.address : '');
+      existing.setAllDayDates(start, end);
+      log(`📅 캘린더 수정: ${eventTitle_(trip)} ${trip.startDate}`);
+      return existing.getId();
     }
 
-    if (targetEvent) {
-      if (action === 'delete') {
-        targetEvent.deleteEvent();
-        console.log(`✅ [캘린더 연동] 구글 캘린더 원본 일정 삭제 완료: ${targetEvent.getTitle()}`);
-      } else if (action === 'update' && updateData) {
-        // 타이틀 갱신 (상태 반영, 기존 메모 보존)
-        const statusPrefix = updateData.status ? `[${updateData.status}]` : `[출장]`;
-        let originalTitle = targetEvent.getTitle();
-        originalTitle = originalTitle.replace(/^\[조율중\]\s*/i, '').replace(/^\[확정\]\s*/i, '').replace(/^\[출장\]\s*/i, '').replace(/^\[취소\]\s*/i, '');
-        
-        // 기존 제목에 새 이름이 아예 포함 안 되어 있다면 새 이름을 덧붙임
-        if (!originalTitle.includes(updateData.name)) {
-          targetEvent.setTitle(`${statusPrefix} ${updateData.name} ${originalTitle}`);
-        } else {
-          targetEvent.setTitle(`${statusPrefix} ${originalTitle}`);
-        }
-        targetEvent.setLocation(updateData.address || "");
-        
-        let descStr = `카테고리: ${updateData.category || '외부 연동'}\n담당자: ${updateData.assignee || '미지정'}\n연락처: ${updateData.contact || '없음'}\n주소: ${updateData.address || '없음'}\n[FaWW 출장연동 ID: ${matchKey}]`;
-        if (updateData.sourceThreadId) {
-          descStr += `\n[Gmail Thread ID: ${updateData.sourceThreadId}]`;
-        }
-        targetEvent.setDescription(descStr);
-
-        // 날짜 업데이트 (종일 일정 기준으로 처리)
-        if (updateData.startDate || updateData.date) {
-          const sDateStr = updateData.startDate || updateData.date.split(' to ')[0];
-          const eDateStr = updateData.endDate || updateData.date.split(' to ')[1] || sDateStr;
-          
-          const gStart = new Date(sDateStr);
-          let gEnd = new Date(eDateStr);
-          gEnd.setDate(gEnd.getDate() + 1); // 구글 캘린더 종일일정의 끝은 Exclusive(+1) 처리
-          
-          targetEvent.setAllDayDates(gStart, gEnd);
-        }
-        console.log(`✅ [캘린더 연동] 구글 캘린더 원본 일정 수정 완료: ${targetEvent.getTitle()}`);
-      }
-      return true;
-    } else {
-      console.log(`⚠️ 일치하는 구글 캘린더 일정을 찾지 못했습니다. (Key: ${matchKey})`);
-      return false;
-    }
+    const ev = cal.createAllDayEvent(eventTitle_(trip), start, end, {
+      description: eventDescription_(key, trip),
+      location: trip.address && trip.address !== '주소 미상' ? trip.address : ''
+    });
+    log(`📅 캘린더 생성: ${eventTitle_(trip)} ${trip.startDate}`);
+    return ev.getId();
   } catch (e) {
-    console.log(`🔥 구글 캘린더 연동 수정/취소 중 에러: ${e.message}`);
-    return false;
+    log(`⚠️ 캘린더 동기화 실패 (Key: ${key}): ${e.message}`);
+    return trip.calendarEventId || null;
   }
 }
 
-/**
- * ==============================================================================
- * [하드코딩 24시간 365일 무적 동기화] Apps Script ➔ Firebase DB 직통 연동 함수
- * ==============================================================================
- * 대표 계정(contact@faww.co.kr)의 구글 캘린더/지메일 일정을 백엔드 권한으로 
- * Firebase Realtime DB (external_events)에 직접 써넣습니다.
- * 브라우저 토큰 만료와 관계없이 24시간 365일 100% 무조건 연동이 유지됩니다.
- */
+function deleteCalendarEventForTrip_(key, trip) {
+  try {
+    const cal = getTargetCalendar_();
+    const ev = findCalendarEventForTrip_(cal, key, trip);
+    if (ev) { ev.deleteEvent(); log(`📅 캘린더 삭제: ${ev.getTitle()}`); }
+  } catch (e) { log(`⚠️ 캘린더 삭제 실패 (Key: ${key}): ${e.message}`); }
+}
+
+/** CalendarApp의 getId()("xxx@google.com")를 웹앱(REST API)과 같은 키로 변환 */
+function restEventKey_(event) {
+  let base = String(event.getId()).replace(/@google\.com$/i, '');
+  try {
+    if (event.isRecurringEvent && event.isRecurringEvent()) {
+      const s = event.getStartTime();
+      base += '_' + (event.isAllDayEvent() ? Utilities.formatDate(s, CONFIG.TIMEZONE, 'yyyyMMdd') : Utilities.formatDate(s, 'UTC', "yyyyMMdd'T'HHmmss'Z'"));
+    }
+  } catch (e) { /* 무시 */ }
+  return base.replace(/[.#$\[\]\/]/g, '_');
+}
+
+// ------------------------------------------------------------------------------
+// 캘린더 → 앱 (external_events)
+// ------------------------------------------------------------------------------
 function syncGoogleCalendarDirectlyToFirebase() {
-  Logger.log("=== 🔄 Apps Script -> Firebase DB 365일 무적 직통 동기화 시작 ===");
-
-  if (!FIREBASE_DB_SECRET || FIREBASE_DB_SECRET === "YOUR_FIREBASE_DB_SECRET_HERE") {
-    Logger.log("❌ Firebase DB Secret이 설정되지 않아 직통 동기화를 건너뜁니다.");
-    return;
-  }
-
+  log('=== 캘린더 → external_events 동기화 ===');
+  if (!FIREBASE_DB_SECRET) return;
   try {
-    const now = new Date();
-    // 과거 3달전부터 미래 6달후까지 일정 수집
-    const startDate = new Date(now.getFullYear(), now.getMonth() - 3, 1);
-    const endDate = new Date(now.getFullYear(), now.getMonth() + 7, 0);
+    const cal = getTargetCalendar_();
+    if (!cal) { log('⚠️ 캘린더 없음'); return; }
+    const w = syncWindow_();
+    const events = cal.getEvents(w.start, w.end);
+    const tz = CONFIG.TIMEZONE;
+    const wStart = Utilities.formatDate(w.start, tz, 'yyyy-MM-dd');
+    const wEnd = Utilities.formatDate(w.end, tz, 'yyyy-MM-dd');
 
-    // 1. 구글 캘린더에서 'FAWW' 캘린더 또는 기본 캘린더 가져오기
-    let targetCalendar = null;
-    const calendars = CalendarApp.getCalendarsByName("FAWW");
-    if (calendars && calendars.length > 0) {
-      targetCalendar = calendars[0];
-    } else {
-      targetCalendar = CalendarApp.getDefaultCalendar();
-    }
-
-    if (!targetCalendar) {
-      Logger.log("⚠️ 캘린더를 찾을 수 없습니다.");
-      return;
-    }
-
-    const events = targetCalendar.getEvents(startDate, endDate);
-    Logger.log(`총 ${events.length}개의 구글 캘린더 일정을 가져왔습니다.`);
-
-    const externalEventsMap = {};
-
-    events.forEach(event => {
-      const eventId = event.getId().replace(/[^a-zA-Z0-9_-]/g, "_");
-      const startObj = event.getStartTime();
-      const endObj = event.getEndTime();
-
-      const sDateStr = Utilities.formatDate(startObj, Session.getScriptTimeZone(), "yyyy-MM-dd");
-      let eDateStr = Utilities.formatDate(endObj, Session.getScriptTimeZone(), "yyyy-MM-dd");
-
-      // 종일 일정일 경우 하루 보정
-      if (event.isAllDayEvent()) {
-        const adjustedEnd = new Date(endObj.getTime() - (24 * 60 * 60 * 1000));
-        if (adjustedEnd >= startObj) {
-          eDateStr = Utilities.formatDate(adjustedEnd, Session.getScriptTimeZone(), "yyyy-MM-dd");
-        }
+    const current = {};
+    events.forEach(ev => {
+      const key = restEventKey_(ev);
+      const s = ev.getStartTime(), e = ev.getEndTime();
+      let sDate = Utilities.formatDate(s, tz, 'yyyy-MM-dd');
+      let eDate = Utilities.formatDate(e, tz, 'yyyy-MM-dd');
+      let timePrefix = '';
+      if (ev.isAllDayEvent()) {
+        const adj = new Date(e.getTime() - 86400000);
+        if (adj >= s) eDate = Utilities.formatDate(adj, tz, 'yyyy-MM-dd');
+      } else {
+        timePrefix = ` [${Utilities.formatDate(s, tz, 'HH:mm')}]`;
       }
-
-      let timePrefix = "";
-      if (!event.isAllDayEvent()) {
-        const timeStr = Utilities.formatDate(startObj, Session.getScriptTimeZone(), "HH:mm");
-        timePrefix = ` [${timeStr}]`;
-      }
-
-      let extractedCategory = "외부 연동";
-      let descStr = event.getDescription() || "";
-      if (typeof descStr === 'string' && descStr.match(/<[^>]+>/)) {
-        descStr = descStr.replace(/<br\s*[\/]?>/gi, '\n').replace(/<\/p>/gi, '\n').replace(/<[^>]+>/g, '').replace(/\n\s*\n/g, '\n').trim();
-      }
-      const catMatch = descStr.match(/카테고리:\s*([^\n]+)/);
-      if (catMatch && catMatch[1]) {
-        extractedCategory = catMatch[1].trim();
-      }
-
-      externalEventsMap[eventId] = {
-        id: eventId,
-        title: `${timePrefix} ${event.getTitle() || "(제목 없음)"}`.trim(),
-        description: descStr,
-        location: event.getLocation() || "",
-        startDate: sDateStr,
-        dueDate: eDateStr,
-        isExternal: true,
-        status: "todo",
-        priority: "low",
-        assignee: "FAWW 자동 연동",
-        category: extractedCategory,
-        colorId: event.getColor() || ""
+      let desc = String(ev.getDescription() || '').replace(/<br\s*\/?>/gi, '\n').replace(/<\/p>/gi, '\n').replace(/<[^>]+>/g, '').replace(/\n\s*\n/g, '\n').trim();
+      const cat = desc.match(/카테고리:\s*([^\n]+)/);
+      current[key] = {
+        google: { id: key, title: `${timePrefix} ${ev.getTitle() || '(제목 없음)'}`.trim(), description: desc, location: ev.getLocation() || '', startDate: sDate, dueDate: eDate, colorId: ev.getColor() || '' },
+        category: cat ? cat[1].trim() : '외부 연동'
       };
     });
 
-    // 2. Firebase DB (external_events) 경로에 직통 덮어쓰기 (PATCH/PUT -> PUT으로 변경하여 삭제 동기화)
-    const patchResponse = UrlFetchApp.fetch(EXTERNAL_EVENTS_DB_URL, {
-      method: 'put',
-      contentType: 'application/json',
-      payload: JSON.stringify(externalEventsMap),
-      muteHttpExceptions: true
-    });
+    const existing = dbGet_('external_events') || {};
+    const patch = {};
+    let created = 0, updated = 0, deleted = 0;
 
-    if (patchResponse.getResponseCode() === 200) {
-      Logger.log(`✅ ${Object.keys(externalEventsMap).length}건의 일정이 Firebase DB에 365일 직통 저장 완료되었습니다.`);
-    } else {
-      Logger.log(`❌ Firebase DB 직통 저장 실패: ${patchResponse.getContentText()}`);
-    }
-
-  } catch (error) {
-    Logger.log(`🔥 365일 무적 직통 동기화 오류: ${error.message}`);
-  }
-
-  Logger.log("=== 🔄 Apps Script -> Firebase DB 365일 무적 직통 동기화 종료 ===");
-}
-
-/**
- * ==============================================================================
- * [신규] FaWW 휴가 데이터 ➔ 구글 캘린더 동기화 함수
- * ==============================================================================
- * Firebase DB의 'leaves' 데이터를 구글 캘린더 'FAWW'에 동기화합니다.
- */
-function syncLeavesToGoogleCalendar() {
-  Logger.log("=== 🔄 FaWW 휴가 -> 구글 캘린더 동기화 시작 ===");
-  if (!FIREBASE_DB_SECRET || FIREBASE_DB_SECRET === "YOUR_FIREBASE_DB_SECRET_HERE") {
-    Logger.log("❌ Firebase DB Secret이 설정되지 않아 휴가 동기화를 건너뜁니다.");
-    return;
-  }
-
-  try {
-    // 1. Firebase에서 leaves 데이터 가져오기
-    const response = UrlFetchApp.fetch(LEAVES_DB_URL, { muteHttpExceptions: true });
-    if (response.getResponseCode() !== 200) {
-      Logger.log("❌ Firebase 휴가 데이터 로드 실패");
-      return;
-    }
-    const leavesData = JSON.parse(response.getContentText()) || {};
-
-    // 2. 구글 캘린더 가져오기
-    let targetCal = null;
-    const cals = CalendarApp.getCalendarsByName("FAWW");
-    if (cals && cals.length > 0) targetCal = cals[0];
-    else targetCal = CalendarApp.getDefaultCalendar();
-
-    if (!targetCal) {
-      Logger.log("⚠️ 캘린더를 찾을 수 없습니다.");
-      return;
-    }
-
-    const now = new Date();
-    const startDate = new Date(now.getFullYear() - 1, 0, 1);
-    const endDate = new Date(now.getFullYear() + 2, 11, 31);
-    const events = targetCal.getEvents(startDate, endDate);
-
-    // 3. 현재 캘린더에 존재하는 휴가 이벤트 매핑 (ID 기준)
-    const existingLeaveEvents = {};
-    events.forEach(event => {
-      const desc = event.getDescription() || "";
-      const match = desc.match(/\[FaWW 휴가연동 ID:\s*([^\]]+)\]/);
-      if (match && match[1]) {
-        existingLeaveEvents[match[1]] = event;
-      }
-    });
-
-    let createdCount = 0;
-    let updatedCount = 0;
-    let deletedCount = 0;
-
-    // 4. Firebase 데이터를 기준으로 캘린더 업데이트 및 생성
-    for (const [key, leave] of Object.entries(leavesData)) {
-      // 승인된(approved) 휴가만 동기화
-      if (leave.status !== 'approved') continue;
-
-      const userName = leave.userName || leave.name || '알수없음';
-      const title = leave.type === 0.5 ? `[반차] ${userName} 오전/오후` : `[휴가] ${userName} 연차`;
-      const desc = `사유: ${leave.reason || '없음'}\n[FaWW 휴가연동 ID: ${key}]`;
-      
-      const dateStr = leave.date || leave.startDate;
-      if (!dateStr) continue;
-
-      const sDate = new Date(dateStr);
-      let eDate = new Date(dateStr);
-      eDate.setDate(eDate.getDate() + 1); // Exclusive
-
-      if (existingLeaveEvents[key]) {
-        const event = existingLeaveEvents[key];
-        let needsUpdate = false;
-        
-        if (event.getTitle() !== title) { event.setTitle(title); needsUpdate = true; }
-        if (event.getDescription() !== desc) { event.setDescription(desc); needsUpdate = true; }
-        
-        const currentStart = event.getAllDayStartDate();
-        const currentEnd = event.getAllDayEndDate();
-        
-        if (!currentStart || !currentEnd || currentStart.getTime() !== sDate.getTime() || currentEnd.getTime() !== eDate.getTime()) {
-          event.setAllDayDates(sDate, eDate);
-          needsUpdate = true;
-        }
-
-        // 색상 강제 지정 (회색/검은색 계열)
-        if (event.getColor() !== CalendarApp.EventColor.GRAY) {
-          event.setColor(CalendarApp.EventColor.GRAY);
-          needsUpdate = true;
-        }
-        
-        if (needsUpdate) updatedCount++;
-        delete existingLeaveEvents[key]; // 처리된 것은 맵에서 제거
+    Object.keys(current).forEach(key => {
+      const g = current[key].google;
+      if (existing[key] && CONFIG.EXTERNAL_EVENTS_PRESERVE_APP_FIELDS) {
+        patch[key] = Object.assign({}, existing[key], g, { isExternal: true, category: existing[key].category || current[key].category });
+        updated++;
       } else {
-        // 생성
-        const newEvent = targetCal.createAllDayEvent(title, sDate, eDate, { description: desc });
-        newEvent.setColor(CalendarApp.EventColor.GRAY);
-        createdCount++;
-      }
-    }
-
-    // 5. Firebase에 없거나 승인 취소된 휴가는 캘린더에서 삭제
-    for (const [key, event] of Object.entries(existingLeaveEvents)) {
-      event.deleteEvent();
-      deletedCount++;
-    }
-
-    Logger.log(`✅ 휴가 동기화 완료: 생성 ${createdCount}건, 수정 ${updatedCount}건, 삭제 ${deletedCount}건`);
-  } catch (error) {
-    Logger.log(`🔥 휴가 동기화 오류: ${error.message}`);
-  }
-  Logger.log("=== 🔄 FaWW 휴가 -> 구글 캘린더 동기화 종료 ===");
-}
-/**
- * [문제 해결용] 특정 메일 스레드의 모든 별표를 강제로 해제하는 함수
- */
-function forceUnstarSpecificThread() {
-  const threads = GmailApp.search('subject:"한국에너지공단 건강증진 프로그램"');
-  if (threads.length > 0) {
-    const thread = threads[0];
-    const msgs = thread.getMessages();
-    let count = 0;
-    msgs.forEach(m => {
-      if(m.isStarred()) {
-        m.unstar();
-        count++;
+        patch[key] = Object.assign({}, g, { isExternal: true, status: 'todo', priority: 'low', assignee: 'FAWW 자동 연동', type: 'task', category: current[key].category });
+        existing[key] ? updated++ : created++;
       }
     });
-    Logger.log(`✅ [${thread.getFirstMessageSubject()}] 스레드 내의 숨겨진 별표 ${count}개를 강제로 해제했습니다! 이제 메인 스크립트를 다시 실행해보세요.`);
-  } else {
-    Logger.log("⚠️ 해당 제목의 메일을 찾을 수 없습니다.");
+    // 조회 범위 안에 있는데 캘린더에 더는 없는 항목 삭제 (옛 "_google_com" 키 포함)
+    Object.keys(existing).forEach(key => {
+      if (current[key]) return;
+      const sd = existing[key] && existing[key].startDate;
+      if (!sd || sd < wStart || sd > wEnd) return;
+      patch[key] = null; deleted++;
+    });
+
+    if (Object.keys(patch).length > 0) dbPatch_('external_events', patch);
+    log(`✅ external_events: 생성 ${created}, 갱신 ${updated}, 삭제 ${deleted} (캘린더 ${events.length}건)`);
+  } catch (e) {
+    log('🔥 external_events 동기화 오류: ' + e.message);
   }
 }
 
+// ------------------------------------------------------------------------------
+// 휴가 → 캘린더
+// ------------------------------------------------------------------------------
+function syncLeavesToGoogleCalendar() {
+  log('=== 휴가 → 캘린더 동기화 ===');
+  if (!FIREBASE_DB_SECRET) return;
+  try {
+    const leaves = dbGet_('leaves') || {};
+    const cal = getTargetCalendar_();
+    if (!cal) return;
+    const now = new Date();
+    const events = cal.getEvents(new Date(now.getFullYear() - 1, 0, 1), new Date(now.getFullYear() + 2, 11, 31));
+    const existing = {};
+    const re = new RegExp(`\\[${LEAVE_ID_TAG}:\\s*([^\\]]+)\\]`);
+    events.forEach(ev => { const m = (ev.getDescription() || '').match(re); if (m) existing[m[1]] = ev; });
+
+    let c = 0, u = 0, d = 0;
+    Object.keys(leaves).forEach(key => {
+      const leave = leaves[key];
+      if (!leave || leave.status !== 'approved') return;
+      const dateStr = normalizeDate_(leave.date || leave.startDate);
+      if (!dateStr) return;
+      const userName = leave.userName || leave.name || '알수없음';
+      const title = leave.type === 0.5 ? `[반차] ${userName} ${leave.subType || '오전/오후'}` : `[휴가] ${userName} 연차`;
+      const desc = `사유: ${leave.reason || '없음'}\n[${LEAVE_ID_TAG}: ${key}]`;
+      const s = parseYmdLocal_(dateStr), e = parseYmdLocal_(dateStr); e.setDate(e.getDate() + 1);
+
+      if (existing[key]) {
+        const ev = existing[key]; let changed = false;
+        if (ev.getTitle() !== title) { ev.setTitle(title); changed = true; }
+        if (ev.getDescription() !== desc) { ev.setDescription(desc); changed = true; }
+        const cs = ev.getAllDayStartDate(), ce = ev.getAllDayEndDate();
+        if (!cs || !ce || cs.getTime() !== s.getTime() || ce.getTime() !== e.getTime()) { ev.setAllDayDates(s, e); changed = true; }
+        if (ev.getColor() !== CalendarApp.EventColor.GRAY) { ev.setColor(CalendarApp.EventColor.GRAY); changed = true; }
+        if (changed) u++;
+        delete existing[key];
+      } else {
+        const ev = cal.createAllDayEvent(title, s, e, { description: desc });
+        ev.setColor(CalendarApp.EventColor.GRAY); c++;
+      }
+    });
+    Object.keys(existing).forEach(key => { existing[key].deleteEvent(); d++; });
+    log(`✅ 휴가: 생성 ${c}, 수정 ${u}, 삭제 ${d}`);
+  } catch (e) { log('🔥 휴가 동기화 오류: ' + e.message); }
+}
+
+// ------------------------------------------------------------------------------
+// 처리 표식
+// ------------------------------------------------------------------------------
+function markProcessed_(msg, processed) {
+  const id = msg.getId();
+  processed[id] = true;
+  dbPatch_('gmailSync/processed', { [id]: { at: Date.now(), threadId: msg.getThread().getId() } });
+  if (CONFIG.MARK_PROCESSED_WITH_STAR) { try { msg.star(); } catch (e) { /* 무시 */ } }
+}
+
+// ------------------------------------------------------------------------------
+// Firebase REST 헬퍼
+// ------------------------------------------------------------------------------
+function dbUrl_(path) { return `${CONFIG.FIREBASE_DB_ROOT}/${path}.json?auth=${encodeURIComponent(FIREBASE_DB_SECRET)}`; }
+function dbGet_(path) {
+  const r = UrlFetchApp.fetch(dbUrl_(path), { method: 'get', muteHttpExceptions: true });
+  if (r.getResponseCode() !== 200) { log(`❌ DB 읽기 실패 ${path}: ${r.getContentText()}`); return undefined; }
+  return JSON.parse(r.getContentText());  // 데이터 없음 = null
+}
+function dbPost_(path, obj) {
+  const r = UrlFetchApp.fetch(dbUrl_(path), { method: 'post', contentType: 'application/json', payload: JSON.stringify(obj), muteHttpExceptions: true });
+  if (r.getResponseCode() !== 200) { log(`❌ DB 등록 실패 ${path}: ${r.getContentText()}`); return null; }
+  const j = JSON.parse(r.getContentText()); return j && j.name ? j.name : null;
+}
+function dbPatch_(path, obj) {
+  const r = UrlFetchApp.fetch(dbUrl_(path), { method: 'patch', contentType: 'application/json', payload: JSON.stringify(obj), muteHttpExceptions: true });
+  if (r.getResponseCode() !== 200) log(`❌ DB 수정 실패 ${path}: ${r.getContentText()}`);
+  return r.getResponseCode() === 200;
+}
+function dbDelete_(path) {
+  const r = UrlFetchApp.fetch(dbUrl_(path), { method: 'delete', muteHttpExceptions: true });
+  if (r.getResponseCode() !== 200) log(`❌ DB 삭제 실패 ${path}: ${r.getContentText()}`);
+  return r.getResponseCode() === 200;
+}
+function todayString_() { return Utilities.formatDate(new Date(), CONFIG.TIMEZONE, 'yyyy-MM-dd'); }
+function log(m) { Logger.log(m); }
+
+// ==============================================================================
+// 운영 도구 (편집기에서 직접 실행)
+// ==============================================================================
+
 /**
- * [문제 해결용] 방금 테스트로 꼬인 강민재님 스레드의 모든 DB 데이터를 싹 비웁니다.
+ * [1회 실행] 예전 버전이 만든 일정에 calendarEventId 를 채웁니다.
+ * 캘린더 설명란의 "[FaWW 출장연동 ID: key]" 태그로 찾아 연결합니다. 아무것도 삭제하지 않습니다.
  */
-function deleteTestTripsFromDB_v2() {
-  const baseDbUrl = FIREBASE_DB_URL.split('.json')[0];
-  const authParam = FIREBASE_DB_URL.split('?')[1] || "";
-  
-  const existingTrips = fetchExistingTrips();
-  const keys = Object.keys(existingTrips);
-  
-  // 강민재님 스레드 아이디 (로그에서 파악된 아이디로 유추하거나 전체를 순회)
-  let deleted = 0;
+function migrateLinkCalendarEventIds() {
+  const trips = dbGet_('businessTrips') || {};
+  const cal = getTargetCalendar_();
+  const w = syncWindow_();
+  const events = cal.getEvents(w.start, w.end);
+  const byKey = {};
+  const re = new RegExp(`\\[${TRIP_ID_TAG}:\\s*([^\\]]+)\\]`);
+  events.forEach(ev => { const m = (ev.getDescription() || '').match(re); if (m) { byKey[m[1]] = byKey[m[1]] || []; byKey[m[1]].push(ev); } });
+
+  let linked = 0, multi = 0;
+  Object.keys(trips).forEach(key => {
+    if (trips[key].calendarEventId) return;
+    const evs = byKey[key];
+    if (!evs) return;
+    if (evs.length > 1) { multi++; log(`⚠️ 같은 ID 태그 일정이 ${evs.length}개: ${trips[key].name} (Key: ${key}) → cleanupDuplicatesDryRun 으로 확인`); }
+    dbPatch_(`businessTrips/${key}`, { calendarEventId: evs[0].getId() });
+    linked++;
+  });
+  log(`✅ calendarEventId 연결 ${linked}건 (ID 중복 ${multi}건)`);
+}
+
+function cleanupDuplicatesDryRun() { auditAndCleanupDuplicates_(true); }
+function cleanupDuplicatesApply() { auditAndCleanupDuplicates_(false); }
+
+/**
+ * 중복 정리.
+ * 1) businessTrips: 같은 날짜·담당자·(이름 유사 또는 주소 동일) 그룹에서 1건만 남김 (확정 > calendarEventId 있음 > 가장 오래된 순)
+ * 2) 구글 캘린더: FaWW가 만든 일정(ID 태그 있음) 중 같은 날짜·같은 제목이 여러 개면 1건만 남김.
+ *    남는 일정이 가리키는 DB 레코드가 없으면(고아) 보고만 함.
+ * 3) external_events: 조회 범위 안에서 캘린더에 없는 항목 삭제 (메인 동기화와 같은 규칙)
+ * dryRun=true 면 로그만 남기고 아무것도 바꾸지 않습니다.
+ */
+function auditAndCleanupDuplicates_(dryRun) {
+  log(`=== 중복 정리 ${dryRun ? '(미리보기)' : '(실행)'} ===`);
+  const trips = dbGet_('businessTrips') || {};
+  const cal = getTargetCalendar_();
+
+  // 1) DB 중복
+  const keys = Object.keys(trips).sort((a, b) => (trips[a].timestamp || 0) - (trips[b].timestamp || 0));
+  const used = {}; let dbRemoved = 0;
   for (let i = 0; i < keys.length; i++) {
-    const key = keys[i];
-    const trip = existingTrips[key];
-    
-    // 강민재 님 메일이거나, 이름에 본부/지역이 들어간 오늘 테스트 건들 일괄 삭제
-    if (trip.assignee === "강민재" || trip.category === "텔러스헬스" || (trip.name && trip.name.includes("본부"))) {
-      UrlFetchApp.fetch(`${baseDbUrl}/${key}.json?${authParam}`, { method: 'delete', muteHttpExceptions: true });
-      deleted++;
+    const k = keys[i]; if (used[k]) continue;
+    const t = trips[k];
+    const group = [k];
+    let weak = false;
+    for (let j = i + 1; j < keys.length; j++) {
+      const k2 = keys[j]; if (used[k2]) continue; const t2 = trips[k2];
+      if ((t.startDate || t.date) !== (t2.startDate || t2.date)) continue;
+      if (!sameAssignee_(t.assignee, t2.assignee)) continue;
+      const strong = similarName_(t.name, t2.name) || sameAddress_(t.address, t2.address);
+      const sameThread = t.sourceThreadId && t.sourceThreadId === t2.sourceThreadId;
+      if (strong || sameThread || looselySimilarName_(t.name, t2.name)) { group.push(k2); if (!strong) weak = true; }
     }
+    if (group.length < 2) continue;
+    group.forEach(g => used[g] = true);
+    const score = g => (trips[g].status === '확정' ? 2 : 0) + (trips[g].calendarEventId ? 1 : 0);
+    group.sort((a, b) => score(b) - score(a) || (trips[a].timestamp || 0) - (trips[b].timestamp || 0));
+    const keep = group[0];
+    log(`[DB 중복${weak ? ' · 유사도 낮음, 확인 필요' : ''}] 유지: "${trips[keep].name}" ${trips[keep].startDate} ${trips[keep].assignee} (Key ${keep})`);
+    group.slice(1).forEach(g => {
+      log(`   삭제 예정: "${trips[g].name}" ${trips[g].startDate} ${trips[g].assignee} ${trips[g].status} (Key ${g})`);
+      if (!dryRun) { cancelTrip_(g, trips); dbRemoved++; }
+    });
   }
-  Logger.log(`✅ 완벽 청소 완료! 총 ${deleted}개의 꼬인 DB 데이터를 싹 다 지웠습니다. 이제 메인 함수를 돌리면 100% 신규 생성으로 깔끔하게 들어갈 겁니다!`);
+
+  // 2) 캘린더 중복 (FaWW 생성분만)
+  const w = syncWindow_();
+  const events = cal.getEvents(w.start, w.end);
+  const re = new RegExp(`\\[${TRIP_ID_TAG}:\\s*([^\\]]+)\\]`);
+  const groups = {}; let calRemoved = 0, orphans = 0;
+  events.forEach(ev => {
+    const m = (ev.getDescription() || '').match(re); if (!m) return;
+    const day = Utilities.formatDate(ev.getStartTime(), CONFIG.TIMEZONE, 'yyyy-MM-dd');
+    const title = norm_(ev.getTitle().replace(/^\[[^\]]*\]\s*/, ''));
+    const gk = `${day}|${title}`;
+    (groups[gk] = groups[gk] || []).push({ ev, tripKey: m[1] });
+  });
+  Object.keys(groups).forEach(gk => {
+    const g = groups[gk];
+    const live = g.filter(x => trips[x.tripKey]);
+    if (live.length === 0) { orphans += g.length; g.forEach(x => log(`[캘린더 고아] "${x.ev.getTitle()}" ${gk.split('|')[0]} → DB에 없는 Key ${x.tripKey} (수동 확인 필요, 삭제하지 않음)`)); return; }
+    if (g.length < 2) return;
+    const keep = live.find(x => trips[x.tripKey].calendarEventId === x.ev.getId()) || live[0];
+    log(`[캘린더 중복] 유지: "${keep.ev.getTitle()}" ${gk.split('|')[0]}`);
+    g.forEach(x => {
+      if (x === keep) return;
+      log(`   삭제 예정: "${x.ev.getTitle()}" (Key ${x.tripKey})`);
+      if (!dryRun) { x.ev.deleteEvent(); calRemoved++; }
+    });
+    if (!dryRun && trips[keep.tripKey].calendarEventId !== keep.ev.getId()) dbPatch_(`businessTrips/${keep.tripKey}`, { calendarEventId: keep.ev.getId() });
+  });
+
+  // 3) external_events
+  if (!dryRun) syncGoogleCalendarDirectlyToFirebase();
+  else {
+    const existing = dbGet_('external_events') || {};
+    const liveKeys = {}; events.forEach(ev => liveKeys[restEventKey_(ev)] = true);
+    const wStart = Utilities.formatDate(w.start, CONFIG.TIMEZONE, 'yyyy-MM-dd'), wEnd = Utilities.formatDate(w.end, CONFIG.TIMEZONE, 'yyyy-MM-dd');
+    let stale = 0;
+    Object.keys(existing).forEach(k => { const sd = existing[k] && existing[k].startDate; if (!liveKeys[k] && sd && sd >= wStart && sd <= wEnd) { stale++; log(`[앱 잔여] "${existing[k].title}" ${sd} (key ${k}) → 캘린더에 없음, 실행 시 삭제`); } });
+    log(`external_events 잔여 ${stale}건`);
+  }
+
+  log(`=== ${dryRun ? '미리보기 끝' : `정리 완료: DB ${dbRemoved}건, 캘린더 ${calRemoved}건 삭제`} (고아 ${orphans}건은 수동 확인) ===`);
+}
+
+/** 가장 최근 스레드의 마지막 메일을 분석만 해 봅니다. DB·캘린더·별표 변경 없음. */
+function previewLatestThreadParse() {
+  const threads = findTargetThreads_(); if (!threads || threads.length === 0) { log('스레드 없음'); return; }
+  const thread = threads[0];
+  const labelInfo = parseTripLabel_(thread); if (!labelInfo) { log('출장 라벨 없음'); return; }
+  const messages = thread.getMessages();
+  const allTrips = dbGet_('businessTrips') || {};
+  const ctx = buildThreadContext_(messages, messages.length - 1, labelInfo, tripsForThread_(allTrips, thread.getId()));
+  log('입력:\n' + JSON.stringify(ctx, null, 2));
+  log('결과:\n' + JSON.stringify(parseWithChatGPT_(ctx), null, 2));
+}
+
+/** 제목으로 찾은 스레드의 처리 표식(별표 + DB)을 지워 다음 실행 때 다시 분석하게 합니다. 일정 자체는 지우지 않습니다. */
+function resetThreadSyncStateBySubject(subject) {
+  subject = subject || PropertiesService.getScriptProperties().getProperty('RESET_SUBJECT');
+  if (!subject) { log('제목을 인자로 주거나 스크립트 속성 RESET_SUBJECT 에 넣으세요.'); return; }
+  const threads = GmailApp.search(`subject:"${subject}"`, 0, 5);
+  if (threads.length === 0) { log('해당 제목 스레드 없음'); return; }
+  const patch = {};
+  threads.forEach(th => th.getMessages().forEach(m => { if (m.isStarred()) m.unstar(); patch[m.getId()] = null; }));
+  dbPatch_('gmailSync/processed', patch);
+  log(`✅ ${threads.length}개 스레드, ${Object.keys(patch).length}개 메일 표식 제거. (주의: 이 스레드의 등록 일정이 DB에 그대로 있으므로 재분석 시 update 로 처리됩니다.)`);
 }

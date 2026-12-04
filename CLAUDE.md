@@ -8,7 +8,7 @@ FaWW 사내 업무 도구(휴가·출장·업무 칸반·캘린더·파일·채�
 
 - 프런트엔드: `index.html` + `public/` 아래 **전역 스크립트**(ES 모듈 아님). `index.html`의 `<script>` 로드 순서가 곧 의존성입니다.
 - 백엔드: Firebase Realtime DB(`coworking-tool-default-rtdb`), Auth(Google), Storage, Functions(v8 compat SDK).
-- 외부 연동: Kakao 지도·모빌리티(`index.js` Functions `getKakaoRoute`), Google Calendar(`public/services/services.js`), Gmail→OpenAI Apps Script(`gmail_sync_apps_script.js`, 별도 배포).
+- 외부 연동: Kakao 지도·모빌리티(`index.js` Functions `getKakaoRoute`), Google Calendar(`public/services/services.js`), Gmail→OpenAI Apps Script(`gmail_sync_apps_script.js`, 별도 배포 — 교체 절차는 `docs/gmail-sync/SETUP.md`). 레포의 이 파일이 실제 배포 코드와 같도록 유지합니다.
 - 보안 규칙: `database.rules.json`.
 
 ## 실제로 실행되는 파일 vs 실행되지 않는 파일
@@ -53,6 +53,7 @@ npx vite build                 # dist 빌드 (배포와 같게: --base=/leave-sy
 node tools/automation/test-phase1a.mjs        # 충돌 엔진
 node tools/automation/test-phase1b.mjs        # 조회·모델
 node tools/refactoring/audit-globals.mjs      # 전역 함수·로드 순서 점검
+node tools/gmail-sync/test-gmail-sync.mjs     # Gmail 연동 Apps Script (가짜 Gmail·DB·캘린더)
 cd tools/mobile-audit && npm install && cd - && npx vite build && node tools/mobile-audit/shoot.mjs   # 모바일 화면 스크린샷 (/tmp/shots)
 cd tools/security-rules && npm install && npm test                                                     # 보안 규칙 (에뮬레이터)
 ```
