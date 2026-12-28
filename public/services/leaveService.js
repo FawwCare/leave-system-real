@@ -3,6 +3,46 @@ function toggleLeaveRange() {
     document.getElementById('leaveEndDate').style.display = isRange ? 'block' : 'none';
     document.getElementById('leaveRangeTilde').style.display = isRange ? 'block' : 'none';
     document.getElementById('leaveType').disabled = isRange;
+    renderLeaveDeductionHint();
+}
+
+// 시작일~종료일 사이의 평일 목록 (YYYY-MM-DD)
+function listLeaveWeekdays(start, end) {
+    const dates = [];
+    let curr = new Date(start), endD = new Date(end);
+    while (curr <= endD) {
+        if (curr.getDay() !== 0 && curr.getDay() !== 6) dates.push(`${curr.getFullYear()}-${String(curr.getMonth() + 1).padStart(2, '0')}-${String(curr.getDate()).padStart(2, '0')}`);
+        curr.setDate(curr.getDate() + 1);
+    }
+    return dates;
+}
+
+// 선택한 날짜가 어느 연차(현재 / 갱신 후)에서 차감되는지 신청 전에 안내
+function renderLeaveDeductionHint() {
+    const hintEl = document.getElementById('leave-deduction-hint');
+    if (!hintEl) return;
+    hintEl.textContent = '';
+    hintEl.style.display = 'none';
+    const profile = AppStore.getCurrentUser();
+    const start = document.getElementById('leaveStartDate').value, end = document.getElementById('leaveEndDate').value;
+    const isRange = document.getElementById('leaveIsRange').checked;
+    if (!auth.currentUser || !profile || !start || (isRange && !end)) return;
+
+    const unit = !isRange && document.getElementById('leaveType').value.startsWith('0.5') ? 0.5 : 1;
+    const parts = window.LeavePeriod.previewDeduction(profile, auth.currentUser.uid, AppStore.getLeaves(), isRange ? listLeaveWeekdays(start, end) : [start], unit);
+    if (parts.length === 0) return;
+    parts.forEach(p => {
+        const row = document.createElement('div');
+        row.textContent = `${p.afterRenewal ? `갱신 후 연차(${formatDateLong(p.period.start)}부터)` : '현재 연차'}에서 ${p.days}일 차감 · 잔여 ${p.before.toFixed(1)}일 → ${p.after.toFixed(1)}일`;
+        if (p.after < 0) row.style.color = 'var(--danger)';
+        hintEl.appendChild(row);
+    });
+    hintEl.style.display = 'block';
+}
+
+// 갱신 후 연차에서 차감되는 휴가 표시
+function leaveRenewalBadge(profile, leave) {
+    return window.LeavePeriod.isAfterRenewal(profile, leave.date) ? ' <span style="font-size:0.75rem; padding:2px 6px; border-radius:4px; background-color:var(--bg-color); color:var(--primary); font-weight:bold;">갱신 후 연차</span>' : '';
 }
 
 async function applyLeave() {
@@ -16,12 +56,8 @@ async function applyLeave() {
         dates.push(start);
     } else {
         if (!start || !end) return await customAlert('시작일과 종료일을 모두 선택해주세요.');
-        let curr = new Date(start), endD = new Date(end);
-        if (curr > endD) return await customAlert('시작일이 종료일보다 늦을 수 없습니다.');
-        while (curr <= endD) {
-            if (curr.getDay() !== 0 && curr.getDay() !== 6) dates.push(`${curr.getFullYear()}-${String(curr.getMonth() + 1).padStart(2, '0')}-${String(curr.getDate()).padStart(2, '0')}`);
-            curr.setDate(curr.getDate() + 1);
-        }
+        if (new Date(start) > new Date(end)) return await customAlert('시작일이 종료일보다 늦을 수 없습니다.');
+        dates = listLeaveWeekdays(start, end);
     }
 
     if (dates.length === 0) return await customAlert('신청할 수 있는 유효한 날짜(평일)가 없습니다.');
@@ -40,6 +76,7 @@ async function applyLeave() {
         // 신청 즉시 입력창 초기화 및 토스트 알림 (체감 속도 대폭 향상)
         document.getElementById('leaveStartDate').value = '';
         document.getElementById('leaveEndDate').value = '';
+        renderLeaveDeductionHint();
         showToast('휴가가 성공적으로 신청되었습니다.', 'info');
     } catch (error) {
         await customAlert('신청 중 오류가 발생했습니다: ' + error.message);
@@ -51,10 +88,16 @@ async function applyLeave() {
 function renderLeaveUI() {
     const currentUserProfile = AppStore.getCurrentUser();
     if (!auth.currentUser || !currentUserProfile) return;
-    let used = 0; const myLeaves = Object.values(AppStore.getLeaves()).filter(l => l.uid === auth.currentUser.uid);
-    myLeaves.forEach(l => { if (l.status === 'approved' || l.status === 'pending' || l.status === 'cancel_requested') used += l.type; });
-    document.getElementById('leave-remain').textContent = (window.parseTotalLeave(currentUserProfile) - used).toFixed(1);
-    document.getElementById('leave-used').textContent = used.toFixed(1);
+    const myLeaves = Object.values(AppStore.getLeaves()).filter(l => l.uid === auth.currentUser.uid);
+    const { current, next } = window.LeavePeriod.summary(currentUserProfile, auth.currentUser.uid, AppStore.getLeaves());
+    document.getElementById('leave-remain').textContent = current.remain.toFixed(1);
+    document.getElementById('leave-used').textContent = current.used.toFixed(1);
+    const nextEl = document.getElementById('leave-next-period');
+    if (nextEl) {
+        nextEl.textContent = next ? `${formatDateLong(next.period.start)}에 연차 갱신 · 갱신 후 잔여 ${next.remain.toFixed(1)}일 (사용 예정 ${next.used.toFixed(1)}일)` : '';
+        nextEl.style.display = next ? 'block' : 'none';
+    }
+    renderLeaveDeductionHint();
     const listEl = document.getElementById('leave-history-list'); listEl.innerHTML = '';
 
     const now = Date.now();
@@ -74,7 +117,7 @@ function renderLeaveUI() {
         let statusText = l.status === 'approved' ? '승인됨' : (l.status === 'pending' ? '승인 대기중' : (l.status === 'cancel_requested' ? '취소 대기중' : (l.status === 'rejected' ? '반려됨' : '취소됨')));
         let color = l.status === 'approved' ? 'var(--success-text)' : (l.status === 'rejected' || l.status === 'cancel_requested' ? 'var(--danger)' : 'var(--warning-text)');
         let btnHtml = (l.status === 'pending' || l.status === 'approved') ? `<button class="cancel-btn" onclick="cancelLeave(${jsAttrArg(l.id)})">취소</button>` : '';
-        li.innerHTML = `<div><div style="font-weight:600;">${escapeHTML(formatDateShort(l.date))}</div><div style="font-size:0.8rem; color:${color}">${statusText}</div></div>${btnHtml}`;
+        li.innerHTML = `<div><div style="font-weight:600;">${escapeHTML(formatDateShort(l.date))}${leaveRenewalBadge(currentUserProfile, l)}</div><div style="font-size:0.8rem; color:${color}">${statusText}</div></div>${btnHtml}`;
         listEl.appendChild(li);
     });
 }
@@ -178,14 +221,15 @@ function renderAdminLeaves() {
         Object.keys(AppStore.getUsers()).forEach(uid => {
             const u = AppStore.getUsers()[uid];
             if (!u.approved) return;
-            let used = 0;
-            Object.values(AppStore.getLeaves()).forEach(l => {
-                if (l.uid === uid && (l.status === 'approved' || l.status === 'pending' || l.status === 'cancel_requested')) used += l.type;
-            });
-            const total = window.parseTotalLeave(u);
+            const { current, next } = window.LeavePeriod.summary(u, uid, AppStore.getLeaves());
+            const { total, used, remain } = current;
+            const nextRowStyle = 'font-size: 0.8rem; color: var(--text-muted); display: flex; justify-content: space-between; margin-top: 0.3rem;';
+            const nextHtml = next
+                ? `<div style="${nextRowStyle}"><span>갱신일:</span> <span>${escapeHTML(formatDateShort(next.period.start))}</span></div><div style="${nextRowStyle}"><span>갱신 후 잔여:</span> <span>${next.remain.toFixed(1)}일 (예정 ${next.used.toFixed(1)}일)</span></div>`
+                : `<div style="${nextRowStyle}"><span>갱신일:</span> <span>미설정</span></div>`;
             const card = document.createElement('div');
             card.style.cssText = 'background-color: var(--card-bg); border: 1px solid var(--border-color); padding: 1rem; border-radius: var(--radius); box-shadow: var(--shadow-sm);';
-            card.innerHTML = `<div style="font-weight: bold; margin-bottom: 0.5rem; display: flex; justify-content: space-between; align-items: center;"><span>${escapeHTML(u.displayName)}</span><button onclick="adminEditTotalLeave(${jsAttrArg(uid)}, ${Number(total) || 0})" style="padding: 0.2rem 0.5rem; font-size: 0.75rem; background-color: var(--col-bg); color: var(--text-main); border: 1px solid var(--border-color); border-radius: 4px; cursor: pointer;">수정</button></div><div style="font-size: 0.85rem; color: var(--text-muted); display: flex; justify-content: space-between;"><span>총 연차:</span> <span>${escapeHTML(total)}일</span></div><div style="font-size: 0.85rem; color: var(--text-muted); display: flex; justify-content: space-between;"><span>사용함:</span> <span style="color: var(--danger);">${used.toFixed(1)}일</span></div><div style="font-size: 0.85rem; color: var(--text-muted); display: flex; justify-content: space-between; margin-top: 0.3rem; padding-top: 0.3rem; border-top: 1px dashed var(--border-color); font-weight: bold;"><span>잔여:</span> <span style="color: var(--primary);">${(total - used).toFixed(1)}일</span></div>`;
+            card.innerHTML = `<div style="font-weight: bold; margin-bottom: 0.5rem; display: flex; justify-content: space-between; align-items: center;"><span>${escapeHTML(u.displayName)}</span><button onclick="adminEditTotalLeave(${jsAttrArg(uid)}, ${Number(total) || 0})" style="padding: 0.2rem 0.5rem; font-size: 0.75rem; background-color: var(--col-bg); color: var(--text-main); border: 1px solid var(--border-color); border-radius: 4px; cursor: pointer;">수정</button></div><div style="font-size: 0.85rem; color: var(--text-muted); display: flex; justify-content: space-between;"><span>총 연차:</span> <span>${escapeHTML(total)}일</span></div><div style="font-size: 0.85rem; color: var(--text-muted); display: flex; justify-content: space-between;"><span>사용함:</span> <span style="color: var(--danger);">${used.toFixed(1)}일</span></div><div style="font-size: 0.85rem; color: var(--text-muted); display: flex; justify-content: space-between; margin-top: 0.3rem; padding-top: 0.3rem; border-top: 1px dashed var(--border-color); font-weight: bold;"><span>잔여:</span> <span style="color: var(--primary);">${remain.toFixed(1)}일</span></div>${nextHtml}`;
             listEl.appendChild(card);
         });
     }
@@ -204,7 +248,7 @@ function renderAdminLeaves() {
                     <div style="font-weight:600; display:flex; align-items:center; gap:6px;">
                         ${escapeHTML(l.userName)} <span style="font-size:0.8rem; padding:2px 6px; border-radius:4px; background-color:var(--bg-color); color:${isCancel ? 'var(--danger)' : 'var(--text-muted)'};">${isCancel ? '취소 요청' : typeText}</span>
                     </div>
-                    <div style="font-size:0.85rem; color:var(--primary); font-weight:bold;">${escapeHTML(formatDateShort(l.date))}</div>
+                    <div style="font-size:0.85rem; color:var(--primary); font-weight:bold;">${escapeHTML(formatDateShort(l.date))}${leaveRenewalBadge(AppStore.getUsers()[l.uid], l)}</div>
                 </div>
                 <div style="display:flex; gap:6px;">
                     <button onclick="adminResolveLeave(${jsAttrArg(l.id)}, 'approved', ${jsAttrArg(l.status)})" style="background-color: #047857; padding: 0.4rem 0.8rem; font-size: 0.8rem;">승인</button>
@@ -249,7 +293,7 @@ function renderAdminLeaves() {
                             <span style="font-size:0.75rem; padding:2px 6px; border-radius:4px; background-color:var(--bg-color); color:var(--text-main);">${typeText}</span>
                             <span style="font-size:0.75rem; padding:2px 6px; border-radius:4px; background-color:var(--bg-color); color:${statusColor}; font-weight:bold;">${statusBadge}</span>
                         </div>
-                        <div style="font-size:0.85rem; color:var(--primary); font-weight:bold;">${escapeHTML(formatDateShort(l.date))} ${l.rejectReason ? `<span style="font-size:0.75rem; color:var(--danger); font-weight:normal;">(사유: ${escapeHTML(l.rejectReason)})</span>` : ''}</div>
+                        <div style="font-size:0.85rem; color:var(--primary); font-weight:bold;">${escapeHTML(formatDateShort(l.date))}${leaveRenewalBadge(AppStore.getUsers()[l.uid], l)} ${l.rejectReason ? `<span style="font-size:0.75rem; color:var(--danger); font-weight:normal;">(사유: ${escapeHTML(l.rejectReason)})</span>` : ''}</div>
                     </div>
                     <div style="display:flex; gap:4px; align-items:center;">
                         ${l.status !== 'approved' ? `<button onclick="adminResolveLeave(${jsAttrArg(l.id)}, 'approved', ${jsAttrArg(l.status)})" style="background-color: #047857; padding: 0.3rem 0.6rem; font-size: 0.75rem;">승인</button>` : ''}
@@ -452,22 +496,13 @@ function downloadLeaveCSV() {
     const usersData = AppStore.getUsers();
     const userStats = {};
 
-    // 사용자별 기본 연차 세팅
+    // 사용자별 현재·갱신 후 연차 계산
     Object.keys(usersData).forEach(uid => {
-        userStats[uid] = { total: window.parseTotalLeave(usersData[uid]), used: 0 };
-    });
-
-    // 사용자별 사용 연차 일괄 계산
-    Object.values(leavesData).forEach(l => {
-        if (l.uid && userStats[l.uid]) {
-            if (l.status === 'approved' || l.status === 'pending' || l.status === 'cancel_requested') {
-                userStats[l.uid].used += l.type;
-            }
-        }
+        userStats[uid] = window.LeavePeriod.summary(usersData[uid], uid, leavesData);
     });
 
     // 한글 깨짐 방지를 위한 BOM(\uFEFF) 추가
-    let csvContent = "\uFEFF결재 상태,이름,날짜,휴가 구분,차감 일수,현재 잔여 연차,비고\n";
+    let csvContent = "\uFEFF결재 상태,이름,날짜,휴가 구분,차감 일수,현재 잔여 연차,비고,차감 연차 시작일,갱신 후 잔여 연차\n";
 
     // 카테고리(상태)별로 먼저 그룹핑하고, 그 안에서 최신순 정렬
     const leavesArray = Object.values(leavesData).sort((a, b) => {
@@ -485,9 +520,13 @@ function downloadLeaveCSV() {
         const typeNum = l.type || 0;
 
         // 개별 팀원의 잔여 연차 매핑
-        let remainDays = '-';
+        let remainDays = '-', nextRemainDays = '-', periodStart = '-';
         if (l.uid && userStats[l.uid]) {
-            remainDays = (userStats[l.uid].total - userStats[l.uid].used).toFixed(1) + '일';
+            const { current, next } = userStats[l.uid];
+            remainDays = current.remain.toFixed(1) + '일';
+            if (next) nextRemainDays = next.remain.toFixed(1) + '일';
+            const period = window.LeavePeriod.periodOf(l.date, window.LeavePeriod.resetMonthOf(usersData[l.uid]));
+            if (period) periodStart = period.start;
         }
 
         let statusText = l.status === 'approved' ? '승인됨' : (l.status === 'pending' ? '대기중' : (l.status === 'cancel_requested' ? '취소 대기중' : (l.status === 'rejected' ? '반려됨' : '취소됨')));
@@ -497,7 +536,7 @@ function downloadLeaveCSV() {
         const safeName = `"${name.replace(/"/g, '""')}"`;
         const safeNote = `"${note.replace(/"/g, '""')}"`;
 
-        csvContent += `${statusText},${safeName},${date},${typeText},${typeNum},${remainDays},${safeNote}\n`;
+        csvContent += `${statusText},${safeName},${date},${typeText},${typeNum},${remainDays},${safeNote},${periodStart},${nextRemainDays}\n`;
     });
 
     const todayStr = new Date().toISOString().slice(0, 10);

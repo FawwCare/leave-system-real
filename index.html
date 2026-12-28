@@ -1103,6 +1103,8 @@
                                 <span>사용 연차: <strong id="leave-used"
                                         style="color: var(--danger); font-size: 1.5rem;">0</strong> 일</span>
                             </div>
+                            <div id="leave-next-period"
+                                style="display: none; margin-top: -0.75rem; font-size: 0.85rem; color: var(--text-muted);"></div>
                             <hr style="border: 0; border-top: 1px dashed var(--border-color); margin: 1.5rem 0;">
                             <h3 style="font-size: 1rem; margin-top: 0; margin-bottom: 1rem;">새 휴가 신청</h3>
                             <div style="display: flex; flex-direction: column; gap: 0.8rem;">
@@ -1113,17 +1115,21 @@
                                 </label>
                                 <div style="display: flex; gap: 0.5rem; align-items: center;">
                                     <input type="text" id="leaveStartDate" class="date-select-btn" placeholder="시작일"
+                                        onchange="renderLeaveDeductionHint()"
                                         style="flex: 1; padding: 0.6rem;">
                                     <span id="leaveRangeTilde"
                                         style="display: none; font-weight: bold; color: var(--text-muted);">~</span>
                                     <input type="text" id="leaveEndDate" class="date-select-btn" placeholder="종료일"
+                                        onchange="renderLeaveDeductionHint()"
                                         style="display: none; flex: 1; padding: 0.6rem;">
                                 </div>
-                                <select id="leaveType" class="search-input" style="padding: 0.6rem;">
+                                <select id="leaveType" class="search-input" onchange="renderLeaveDeductionHint()" style="padding: 0.6rem;">
                                     <option value="1">연차 (1일)</option>
                                     <option value="0.5am">오전 반차 (0.5일)</option>
                                     <option value="0.5pm">오후 반차 (0.5일)</option>
                                 </select>
+                                <div id="leave-deduction-hint" aria-live="polite"
+                                    style="display: none; font-size: 0.85rem; font-weight: 600; color: var(--primary);"></div>
                                 <button id="applyLeaveBtn" onclick="applyLeave()"
                                     style="width: 100%; margin-top: 0.5rem;">신청하기</button>
                             </div>
@@ -2348,6 +2354,8 @@
     <script src="/features/map.js"></script>
     <script src="/services/privateChatUtils.js"></script>
     <script src="/services/textUtils.js"></script>
+    <script src="/features/automation/staff-roster.js"></script>
+    <script src="/services/leavePeriod.js"></script>
     <script src="/services/leaveService.js"></script>
     <script src="/services/myPageService.js"></script>
     <script src="/services/services.js"></script>
@@ -2361,7 +2369,6 @@
     <script src="/features/automation/trip-review-data.js"></script>
     <script src="/features/automation/trip-review-model.js"></script>
     <script src="/features/automation/trip-review-view.js"></script>
-    <script src="/features/automation/staff-roster.js"></script>
     <script src="/features/automation/schedule-parse.js"></script>
     <script src="/features/automation/staff-recommend.js"></script>
     <script src="/features/automation/recommend-view.js"></script>
