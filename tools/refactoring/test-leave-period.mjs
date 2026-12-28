@@ -31,7 +31,9 @@ eq('갱신일에 걸친 기간 신청은 나눠서 차감', LP.previewDeduction(
 const bonus = LP.summary(user('류재진', 17), 'u', L, T);
 eq('보상 연차 17일은 현재 기간만, 갱신 후는 15일', [bonus.current.total, bonus.next.total, bonus.next.remain], [17, 15, 13]);
 eq('갱신일이 되면 17일 → 15일', LP.summary(user('류재진', 17), 'u', L, '2027-02-01').current.total, 15);
-eq('1월 갱신: 12/31 은 17일, 1/1 은 15일', ['2026-12-31', '2027-01-01'].map(d => LP.summary(user('이지희', 17), 'u', {}, d).current.total), [17, 15]);
+eq('이지희: 2027년 연차만 17일, 2028년은 기본 15일', ['2026-12-31', '2027-01-01', '2027-12-31', '2028-01-01'].map(d => LP.summary(user('이지희', 15), 'u', {}, d).current.total), [15, 17, 17, 15]);
+eq('이지희: 갱신 전에도 갱신 후 잔여를 17일로 표시', LP.summary(user('이지희', 15), 'u', {}, T).next.remain, 17);
+eq('이지희: 갱신 후 관리자가 수정하면 수정값 우선', LP.summary({ ...user('이지희', 18), leaveTotalPeriod: '2027-01-01' }, 'u', {}, '2027-03-01').current.total, 18);
 const later = { ...user('류재진', 18), leaveTotalPeriod: '2027-02-01' };
 eq('갱신 후 수정한 총 연차는 그 기간에만 적용', ['2027-01-31', '2027-02-01', '2028-02-01'].map(d => LP.summary(later, 'u', {}, d).current.total), [15, 18, 15]);
 eq('갱신월 없는 계정은 설정한 총 연차 유지', LP.summary(user('대장', 17), 'u', {}, '2028-01-01').current.total, 17);

@@ -22,6 +22,10 @@
         '민홍': 10
     };
     const DEFAULT_TOTAL = 15;
+    // 갱신 전에 미리 정해 둔 총 연차 (직원 key → 기간 시작일 → 일수). 그 기간에 관리자가 수정하면 수정한 값이 우선
+    const PRESET_TOTALS = {
+        '이지희': { '2027-01-01': 17 }
+    };
     // leaveTotalPeriod(총 연차가 적용되는 기간의 시작일) 기록이 없는 기존 총 연차는 이 날짜가 속한 기간의 값으로 본다
     const LEGACY_TOTAL_DATE = '2026-12-28';
     const COUNTED_STATUSES = ['approved', 'pending', 'cancel_requested'];
@@ -32,10 +36,14 @@
         return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
     }
 
-    function resetMonthOf(profile) {
+    function staffKeyOf(profile) {
         if (!profile || !root.FawwStaffRoster) return null;
         const hit = root.FawwStaffRoster.resolveToken(profile.displayName);
-        return (hit.status === 'matched' && LEAVE_RESET_MONTHS[hit.key]) || null;
+        return hit.status === 'matched' ? hit.key : null;
+    }
+
+    function resetMonthOf(profile) {
+        return LEAVE_RESET_MONTHS[staffKeyOf(profile)] || null;
     }
 
     /** 날짜(YYYY-MM-DD)가 속한 연차 기간. end 는 다음 갱신일(기간에 포함되지 않음) */
@@ -49,7 +57,9 @@
     function totalOf(profile, period) {
         if (!period) return root.parseTotalLeave(profile);
         const setFor = profile.leaveTotalPeriod || periodOf(LEGACY_TOTAL_DATE, resetMonthOf(profile)).start;
-        return setFor === period.start ? root.parseTotalLeave(profile) : DEFAULT_TOTAL;
+        if (setFor === period.start) return root.parseTotalLeave(profile);
+        const preset = PRESET_TOTALS[staffKeyOf(profile)];
+        return (preset && preset[period.start]) || DEFAULT_TOTAL;
     }
 
     /** dateStr 이 속한 기간의 총량·사용·잔여 */
