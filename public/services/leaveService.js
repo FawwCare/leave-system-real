@@ -456,7 +456,9 @@ async function submitAdminAddLeave() {
 }
 
 async function adminEditTotalLeave(uid, currentTotal) {
-    const newTotal = await customPrompt('이번 연차 기간의 총 연차 (갱신되면 기본 15일로 돌아갑니다):', currentTotal);
+    const profile = (AppStore.getUsers() || {})[uid];
+    const renewalNote = window.LeavePeriod.resetMonthOf(profile) ? ` (갱신되면 ${window.LeavePeriod.yearlyTotalOf(profile)}일로 돌아갑니다)` : '';
+    const newTotal = await customPrompt(`총 연차 설정${renewalNote}:`, currentTotal);
     if (newTotal !== null && newTotal.trim() !== '') {
         const val = parseFloat(newTotal);
         if (!isNaN(val)) {
