@@ -237,6 +237,8 @@ server.listen(0, '127.0.0.1', async () => {
             }
         };
 
+        // 갱신 기간 계산은 leavePeriod.js 가 window 에 등록
+        vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../../../public/services/leavePeriod.js'), 'utf8'), sandboxLeave);
         vm.runInNewContext(leaveCode, sandboxLeave);
 
         const subReq = dbRequests.find(r => r.type === 'limitToLast');
