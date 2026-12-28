@@ -3,6 +3,7 @@
  * 휴가는 '신청한 날'이 아니라 '휴가를 쓰는 날'이 속한 연차 기간에서 차감한다.
  *   예) 2월 갱신 직원이 12월에 2월 1일 휴가를 신청 → 2월 1일부터 시작하는 새 연차에서 차감
  * 갱신일은 해당 월 1일이며, 갱신일 당일부터 새 연차로 계산한다.
+ * 갱신되면 총 연차는 기본 15일로 돌아간다. 관리자가 수정한 총 연차(보상 연차 등)는 수정한 그 기간에만 적용한다.
  * 갱신월이 없는 계정은 기간 구분 없이 전체 기록을 합산한다 (기존 방식).
  * 이름 ↔ 계정 연결은 직원 명부(FawwStaffRoster)를 사용하므로 staff-roster.js 다음에 로드한다.
  */
@@ -20,6 +21,13 @@
         '장성진': 10,
         '민홍': 10
     };
+    const DEFAULT_TOTAL = 15;
+    // 갱신 전에 미리 정해 둔 총 연차 (직원 key → 기간 시작일 → 일수). 그 기간에 관리자가 수정하면 수정한 값이 우선
+    const PRESET_TOTALS = {
+        '이지희': { '2027-01-01': 17 }
+    };
+    // leaveTotalPeriod(총 연차가 적용되는 기간의 시작일) 기록이 없는 기존 총 연차는 이 날짜가 속한 기간의 값으로 본다
+    const LEGACY_TOTAL_DATE = '2026-12-28';
     const COUNTED_STATUSES = ['approved', 'pending', 'cancel_requested'];
     const pad = (n) => String(n).padStart(2, '0');
 
@@ -28,10 +36,14 @@
         return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
     }
 
-    function resetMonthOf(profile) {
+    function staffKeyOf(profile) {
         if (!profile || !root.FawwStaffRoster) return null;
         const hit = root.FawwStaffRoster.resolveToken(profile.displayName);
-        return (hit.status === 'matched' && LEAVE_RESET_MONTHS[hit.key]) || null;
+        return hit.status === 'matched' ? hit.key : null;
+    }
+
+    function resetMonthOf(profile) {
+        return LEAVE_RESET_MONTHS[staffKeyOf(profile)] || null;
     }
 
     /** 날짜(YYYY-MM-DD)가 속한 연차 기간. end 는 다음 갱신일(기간에 포함되지 않음) */
@@ -40,6 +52,14 @@
         if (!m || !resetMonth) return null;
         const year = Number(m[2]) >= resetMonth ? Number(m[1]) : Number(m[1]) - 1;
         return { start: `${year}-${pad(resetMonth)}-01`, end: `${year + 1}-${pad(resetMonth)}-01` };
+    }
+
+    function totalOf(profile, period) {
+        if (!period) return root.parseTotalLeave(profile);
+        const setFor = profile.leaveTotalPeriod || periodOf(LEGACY_TOTAL_DATE, resetMonthOf(profile)).start;
+        if (setFor === period.start) return root.parseTotalLeave(profile);
+        const preset = PRESET_TOTALS[staffKeyOf(profile)];
+        return (preset && preset[period.start]) || DEFAULT_TOTAL;
     }
 
     /** dateStr 이 속한 기간의 총량·사용·잔여 */
@@ -51,7 +71,7 @@
             if (period && !(l.date >= period.start && l.date < period.end)) return;
             used += Number(l.type) || 0;
         });
-        const total = root.parseTotalLeave(profile);
+        const total = totalOf(profile, period);
         return { period, total, used, remain: total - used };
     }
 
