@@ -456,23 +456,28 @@ async function submitAdminAddLeave() {
 }
 
 async function adminEditTotalLeave(uid, currentTotal) {
-    const newTotal = await customPrompt('연차 개수 설정:', currentTotal);
+    const newTotal = await customPrompt('이번 연차 기간의 총 연차 (갱신되면 기본 15일로 돌아갑니다):', currentTotal);
     if (newTotal !== null && newTotal.trim() !== '') {
         const val = parseFloat(newTotal);
         if (!isNaN(val)) {
             try {
-                await db.ref('users/' + uid).update({ leaveTotal: val, totalLeave: val });
-                // AppStore 메모리 즉시 동기화
                 const users = AppStore.getUsers() || {};
+                // 수정한 총 연차는 현재 연차 기간에만 적용 (갱신되면 기본 15일)
+                const { period } = window.LeavePeriod.balance(users[uid], uid, {});
+                const leaveTotalPeriod = period ? period.start : null;
+                await db.ref('users/' + uid).update({ leaveTotal: val, totalLeave: val, leaveTotalPeriod });
+                // AppStore 메모리 즉시 동기화
                 if (users[uid]) {
                     users[uid].leaveTotal = val;
                     users[uid].totalLeave = val;
+                    users[uid].leaveTotalPeriod = leaveTotalPeriod;
                     AppStore.setUsers(users);
                 }
                 const currentUser = AppStore.getCurrentUser();
                 if (currentUser && (currentUser.uid === uid || currentUser.id === uid)) {
                     currentUser.leaveTotal = val;
                     currentUser.totalLeave = val;
+                    currentUser.leaveTotalPeriod = leaveTotalPeriod;
                     AppStore.setCurrentUser(currentUser);
                 }
                 showToast('연차 수가 성공적으로 변경되었습니다.', 'info');
